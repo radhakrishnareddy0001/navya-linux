@@ -609,10 +609,10 @@ class NavyaHUD(Gtk.Application):
     def do_activate(self):
         css = Gtk.CssProvider()
         css.load_from_string(
-            "window, window.background { background: transparent; box-shadow: none; }"
+            "window, window.background, .background { background: none; background-color: transparent; box-shadow: none; }"
         )
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
         )
 
         # Layer 1: Fullscreen click-through flowing screen-edge glow

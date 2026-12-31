@@ -32,6 +32,20 @@ SENSITIVE_WINDOW_TERMS = (
     "zenity",
 )
 
+COMMS_WINDOW_TERMS = (
+    "whatsapp",
+    "discord",
+    "telegram",
+    "signal",
+    "slack",
+    "gmail",
+    "outlook",
+    "proton mail",
+    "gemini",
+    "chatgpt",
+    "claude",
+)
+
 TERMINAL_WINDOW_TERMS = (
     "kitty",
     "alacritty",
@@ -88,6 +102,7 @@ SHELL_METACHARS = set(";|&<>`$\n\r()")
 SHELL_GLOBCHARS = set("*?[")
 
 HOME_DIR = Path.home()
+REPO_DIR = Path(__file__).resolve().parent.parent
 PROTECTED_DIRS = (
     HOME_DIR / ".ssh",
     HOME_DIR / ".gnupg",
@@ -99,10 +114,15 @@ PROTECTED_DIRS = (
     HOME_DIR / ".aws",
     HOME_DIR / ".kube",
     HOME_DIR / ".local" / "share" / "keyrings",
+    HOME_DIR / ".local" / "share" / "kwalletd",
+    HOME_DIR / ".config" / "Bitwarden",
+    HOME_DIR / ".local" / "state" / "navya",
+    REPO_DIR / "chats",
 )
 PROTECTED_FILES = (
     HOME_DIR / ".netrc",
     HOME_DIR / ".git-credentials",
+    AUDIT_LOG_PATH,
 )
 
 ALLOWED_APPS = {
@@ -180,10 +200,23 @@ BLOCKED_KEY_COMBOS = frozenset({
 SECRET_PATTERN = re.compile(
     r"(?i)\b(password|passwd|secret|token|api[_-]?key|otp|pin)\s*([:=])\s*\S+"
 )
+TOKEN_PATTERN = re.compile(
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{16,}"
+    r"|nvapi-[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|gsk_[A-Za-z0-9_-]{16,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|Bearer\s+[A-Za-z0-9._-]{16,}"
+    r")"
+)
 
 
 def redact_text(value):
-    return SECRET_PATTERN.sub(r"\1\2[REDACTED]", str(value))
+    cleaned = SECRET_PATTERN.sub(r"\1\2[REDACTED]", str(value))
+    return TOKEN_PATTERN.sub("[REDACTED]", cleaned)
 
 
 def is_secret_path(raw_path):
@@ -253,11 +286,14 @@ def classify_shell_command(cmd_str):
         base, rest = _extract_command_token(tokens)
         if base in BLOCKED_SHELL_BINS or base.startswith("mkfs"):
             return "block", f"Destructive command blocked ({base})."
-        if base == "find" and any(t == "-delete" for t in rest):
-            return "block", "Destructive find -delete blocked."
+        if base == "find" and any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for t in rest):
+            return "block", "Destructive or exec-capable find flag blocked."
         for arg in tokens[1:]:
-            if not arg.startswith("-"):
-                secret, matched = is_secret_path(arg)
+            candidates = [arg] if not arg.startswith("-") else []
+            if "=" in arg:
+                candidates.append(arg.split("=", 1)[1])
+            for cand in candidates:
+                secret, matched = is_secret_path(cand)
                 if secret:
                     return "block", f"Access to protected secret path blocked ({matched})."
 
@@ -275,8 +311,11 @@ def classify_shell_command(cmd_str):
     first_base = os.path.basename(parts[0])
     if first_base in SAFE_SHELL_BINS:
         for arg in parts[1:]:
-            if not arg.startswith("-"):
-                secret, matched = is_secret_path(arg)
+            candidates = [arg] if not arg.startswith("-") else []
+            if "=" in arg:
+                candidates.append(arg.split("=", 1)[1])
+            for cand in candidates:
+                secret, matched = is_secret_path(cand)
                 if secret:
                     return "block", f"Access to protected secret path blocked ({matched})."
         return "run", f"Safe read-only command ({first_base})."
@@ -314,7 +353,7 @@ class AuditLogger:
 
     def start_session(self, user_prompt, readonly):
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        bwrap_tag = " + BWRAP SANDBOX" if os.environ.get("NAVYA_BWRAP_TEST", "0").strip() == "1" else ""
+        bwrap_tag = " + BWRAP SANDBOX" if os.environ.get("NAVYA_DISABLE_BWRAP", "0").strip() != "1" else ""
         mode = "READ-ONLY (dry-run)" if readonly else f"GUARDED (3-tier shell + Zenity + pkexec{bwrap_tag})"
         eq_bar = "=" * 72
         dash_bar = "-" * 72
@@ -595,9 +634,14 @@ class DesktopController:
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
+            "--tmpfs", "/run",
             "--bind", str(sandbox_dir), str(sandbox_dir),
             "--chdir", str(sandbox_dir),
             "--unshare-net",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--cap-drop", "ALL",
             "--new-session",
             "--die-with-parent",
         ]
@@ -637,17 +681,23 @@ class DesktopController:
         except (TypeError, ValueError):
             limit = 30
 
-        bwrap_mode = os.environ.get("NAVYA_BWRAP_TEST", "0").strip() == "1"
+        bwrap_mode = os.environ.get("NAVYA_DISABLE_BWRAP", "0").strip() != "1"
         if bwrap_mode:
             argv, bwrap_err = self._build_bwrap_cmd(cmd_str)
             if argv is None:
-                return "ERROR", bwrap_err
+                return "BLOCKED", f"Sandbox unavailable: {bwrap_err}"
         else:
             argv = ["/usr/bin/bash", "-lc", cmd_str]
 
         job_id = uuid.uuid4().hex
-        env = os.environ.copy()
-        env["NAVYA_JOB_ID"] = job_id
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(HOME_DIR),
+            "USER": os.environ.get("USER", ""),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "TERM": "xterm-256color",
+            "NAVYA_JOB_ID": job_id,
+        }
 
         proc = None
         try:
@@ -663,9 +713,9 @@ class DesktopController:
             stdout, stderr = proc.communicate(timeout=limit)
             parts = []
             if stdout and stdout.strip():
-                parts.append(f"STDOUT: {stdout.strip()[:1400]}")
+                parts.append(f"STDOUT: {redact_text(stdout.strip())[:1400]}")
             if stderr and stderr.strip():
-                parts.append(f"STDERR: {stderr.strip()[:600]}")
+                parts.append(f"STDERR: {redact_text(stderr.strip())[:600]}")
             body = " | ".join(parts) if parts else "(no output)"
             tag = "EXECUTED" if proc.returncode == 0 else "ERROR"
             return tag, f"exit={proc.returncode} | {body}"
@@ -729,9 +779,9 @@ class DesktopController:
                 return "BLOCKED", f"Admin auth failed (exit=127): {err_txt}"
             parts = []
             if stdout and stdout.strip():
-                parts.append(f"STDOUT: {stdout.strip()[:1400]}")
+                parts.append(f"STDOUT: {redact_text(stdout.strip())[:1400]}")
             if stderr and stderr.strip():
-                parts.append(f"STDERR: {stderr.strip()[:600]}")
+                parts.append(f"STDERR: {redact_text(stderr.strip())[:600]}")
             body = " | ".join(parts) if parts else "(no output)"
             tag = "EXECUTED" if proc.returncode == 0 else "ERROR"
             return tag, f"exit={proc.returncode} | {body}"
@@ -1116,6 +1166,16 @@ class DesktopController:
             return "EXECUTED", f"Scrolled {d} ({steps} ticks)."
         return "ERROR", (res.stderr or res.stdout or "scroll failed").strip()
 
+    def is_comms_window(self, win_info=None):
+        info = win_info if win_info is not None else self.get_active_window_info()
+        cls = info.get("class", "")
+        ttl = info.get("title", "")
+        hay = f"{cls} {ttl}".lower()
+        for term in COMMS_WINDOW_TERMS:
+            if term in hay:
+                return True, term, ttl or term
+        return False, "", ""
+
     def type_text(self, text, press_enter=False):
         raw = str(text or "")
         cleaned = re.sub(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]", " ", raw)
@@ -1126,6 +1186,16 @@ class DesktopController:
         status, msg = self._guard_live(check_sensitive=True, check_terminal=True)
         if status != "OK":
             return status, f"Would type {len(cleaned)} chars (enter={bool(press_enter)}). {msg}"
+        if press_enter:
+            is_comms, _term, title = self.is_comms_window()
+            if is_comms:
+                approved, confirm_msg = self.confirm_action(
+                    "Navya: Confirm Send Message",
+                    f"Active window: {title}\n\nType and press Enter?\n\n{cleaned[:200]}",
+                    timeout=30,
+                )
+                if not approved:
+                    return "BLOCKED", confirm_msg
         if not shutil.which("wtype"):
             return "ERROR", "wtype is not installed."
         res = run_cmd(["wtype", "--", cleaned], timeout=8)
@@ -1154,6 +1224,16 @@ class DesktopController:
         status, msg = self._guard_live(check_sensitive=True, check_terminal=True)
         if status != "OK":
             return status, f"Would press key combo {combo}. {msg}"
+        if key_sym == "Return":
+            is_comms, _term, title = self.is_comms_window()
+            if is_comms:
+                approved, confirm_msg = self.confirm_action(
+                    "Navya: Confirm Enter in Chat",
+                    f"Active window: {title}\n\nPress {combo} in this window?",
+                    timeout=30,
+                )
+                if not approved:
+                    return "BLOCKED", confirm_msg
         if not shutil.which("wtype"):
             return "ERROR", "wtype is not installed."
         args = ["wtype"]
