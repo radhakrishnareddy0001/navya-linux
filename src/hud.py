@@ -591,6 +591,8 @@ class NavyaHUD(Gtk.Application):
         return False
 
     def _clear_input_region(self, win):
+        if win is getattr(self, "hud_win", None):
+            return True
         try:
             surface = win.get_surface()
             if surface is not None:
@@ -601,16 +603,37 @@ class NavyaHUD(Gtk.Application):
         return False
 
     def on_hud_map(self, win):
-        self._hud_input_cleared = self._clear_input_region(win)
+        self._hud_input_cleared = True
 
     def on_glow_map(self, win):
         self._glow_input_cleared = self._clear_input_region(win)
 
     def do_activate(self):
+        def _rgb(key, fb):
+            pal = getattr(self, "palette", None)
+            c = pal.get(key, fb) if isinstance(pal, dict) else fb
+            return int(c[0] * 255), int(c[1] * 255), int(c[2] * 255)
+
+        pr, pg, pb = _rgb("pill", (0.14, 0.12, 0.18))
+        cr, cg, cb = _rgb("card", (0.10, 0.09, 0.14))
+        tr, tg, tb = _rgb("text", (0.95, 0.93, 0.96))
+        sr, sg, sb = _rgb("subtext", (0.76, 0.72, 0.80))
+        acc_key = STATE_CONFIG.get("listening", {}).get("accent", "accent")
+        ar, ag, ab = _rgb(acc_key, (0.86, 0.56, 0.72))
+
+        css_text = chr(10).join([
+            "window, window.background, .background { background: none; background-color: transparent; box-shadow: none; }",
+            f".navya-chat-bar {{ background: linear-gradient(180deg, rgba({pr},{pg},{pb},0.80), rgba({cr},{cg},{cb},0.74)); border: 1px solid rgba({ar},{ag},{ab},0.42); border-radius: 999px; padding: 3px 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.28); }}",
+            ".navya-chat-bar.api-key { border: 1px solid rgba(96, 188, 255, 0.80); background-color: rgba(14, 24, 38, 0.92); }",
+            f".navya-chat-entry {{ background: rgba(255,255,255,0.06); color: rgb({tr},{tg},{tb}); border: none; border-radius: 999px; padding: 2px 10px; min-height: 24px; font-size: 12px; caret-color: rgb({ar},{ag},{ab}); }}",
+            f".navya-chat-entry:focus {{ background: rgba(255,255,255,0.11); outline: none; box-shadow: none; }}",
+            f".navya-mode-btn {{ background: rgba({ar},{ag},{ab},0.18); color: rgb({tr},{tg},{tb}); border: 1px solid rgba({ar},{ag},{ab},0.38); border-radius: 999px; padding: 2px 8px; font-size: 10px; font-weight: 700; min-height: 22px; }}",
+            ".navya-mode-btn.cloud { background: rgba(56, 160, 255, 0.28); color: #bfe8ff; border-color: rgba(96, 188, 255, 0.60); }",
+            f".navya-send-btn {{ background: rgba({ar},{ag},{ab},0.30); color: rgb({tr},{tg},{tb}); border: none; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 700; min-height: 22px; }}",
+            f".navya-stop-btn {{ background: rgba(255, 86, 112, 0.22); color: rgb({sr},{sg},{sb}); border: 1px solid rgba(255, 96, 124, 0.36); border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 700; min-height: 22px; }}",
+        ])
         css = Gtk.CssProvider()
-        css.load_from_string(
-            "window, window.background, .background { background: none; background-color: transparent; box-shadow: none; }"
-        )
+        css.load_from_string(css_text)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
         )
@@ -642,7 +665,11 @@ class NavyaHUD(Gtk.Application):
         self.glow_win.set_child(self.glow_area)
         self.glow_win.present()
 
-        # Layer 2: Liquid-drop / glass pill + caption card
+        # Layer 2: Liquid-drop / glass pill + caption card + theme-matched chat pill overlay
+        self.api_key_mode = False
+        self.backend_mode = "local"
+        self._chat_y = 86.0
+        self._last_chat_margin = -1
         self.hud_win = Gtk.ApplicationWindow(application=self)
         self.hud_win.set_default_size(self.CANVAS_W, self.CANVAS_H)
         self.hud_win.set_decorated(False)
@@ -658,21 +685,223 @@ class NavyaHUD(Gtk.Application):
             LayerShell.set_anchor(self.hud_win, LayerShell.Edge.BOTTOM, True)
             LayerShell.set_margin(self.hud_win, LayerShell.Edge.BOTTOM, 0)
         LayerShell.set_exclusive_zone(self.hud_win, -1)
-        LayerShell.set_keyboard_mode(self.hud_win, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_keyboard_mode(self.hud_win, LayerShell.KeyboardMode.ON_DEMAND)
 
         self.hud_area = Gtk.DrawingArea()
         self.hud_area.set_content_width(self.CANVAS_W)
         self.hud_area.set_content_height(self.CANVAS_H)
         self.hud_area.set_draw_func(self.on_hud_draw)
-        self.hud_win.set_child(self.hud_area)
+
+        self.chat_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        self.chat_bar.set_halign(Gtk.Align.CENTER)
+        self.chat_bar.set_valign(Gtk.Align.START if self.from_top else Gtk.Align.END)
+        self.chat_bar.set_size_request(min(410, self.CANVAS_W - 40), 32)
+        self.chat_bar.add_css_class("navya-chat-bar")
+        self.chat_bar.set_visible(False)
+
+        self.mode_btn = Gtk.Button(label="LOCAL")
+        self.mode_btn.add_css_class("navya-mode-btn")
+        self.mode_btn.connect("clicked", self._on_mode_click)
+
+        self.chat_entry = Gtk.Entry()
+        self.chat_entry.set_hexpand(True)
+        self.chat_entry.set_placeholder_text("Ask or interrupt Navya...")
+        self.chat_entry.add_css_class("navya-chat-entry")
+        self.chat_entry.connect("activate", self._on_chat_submit)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_entry_key)
+        self.chat_entry.add_controller(key_ctrl)
+
+        click_ctrl = Gtk.GestureClick()
+        click_ctrl.connect("pressed", lambda *_args: self.chat_entry.grab_focus())
+        self.chat_entry.add_controller(click_ctrl)
+
+        self.send_btn = Gtk.Button(label="Go")
+        self.send_btn.add_css_class("navya-send-btn")
+        self.send_btn.connect("clicked", self._on_chat_submit)
+
+        self.stop_btn = Gtk.Button(label="Stop")
+        self.stop_btn.add_css_class("navya-stop-btn")
+        self.stop_btn.connect("clicked", self._on_stop_click)
+
+        self.chat_bar.append(self.mode_btn)
+        self.chat_bar.append(self.chat_entry)
+        self.chat_bar.append(self.send_btn)
+        self.chat_bar.append(self.stop_btn)
+
+        self.hud_overlay = Gtk.Overlay()
+        self.hud_overlay.set_child(self.hud_area)
+        self.hud_overlay.add_overlay(self.chat_bar)
+        self.hud_win.set_child(self.hud_overlay)
         self.hud_win.present()
 
         self.hud_area.add_tick_callback(self.on_frame_tick)
+        self.hud_area.add_tick_callback(self._sync_chat_pill_tick)
 
         if self.demo:
             threading.Thread(target=self.run_demo, daemon=True).start()
         else:
             threading.Thread(target=self.read_stdin, daemon=True).start()
+
+    def _update_hud_input_region(self, visible, margin):
+        if self.hud_win is None:
+            return
+        surface = self.hud_win.get_surface()
+        if surface is None:
+            return
+        if not visible:
+            if getattr(self, "_last_input_rect", "unset") is not None:
+                surface.set_input_region(cairo.Region())
+                self._last_input_rect = None
+            return
+        x, y, w, h = 0, 0, 0, 0
+        try:
+            ok, rect = self.chat_bar.compute_bounds(self.hud_win)
+            if ok and rect.get_width() > 20 and rect.get_height() > 10:
+                x = max(0, int(rect.get_x()) - 4)
+                y = max(0, int(rect.get_y()) - 4)
+                w = int(rect.get_width()) + 8
+                h = int(rect.get_height()) + 8
+        except Exception:
+            pass
+        if w <= 20:
+            bw = max(self.chat_bar.get_width(), min(410, self.CANVAS_W - 40))
+            bh = max(self.chat_bar.get_height(), 36)
+            x = max(0, int((self.CANVAS_W - bw) / 2) - 4)
+            y = max(0, (margin if self.from_top else int(self.CANVAS_H - margin - bh)) - 4)
+            w = bw + 8
+            h = bh + 8
+        key = (x, y, w, h)
+        if getattr(self, "_last_input_rect", None) != key:
+            surface.set_input_region(cairo.Region(cairo.RectangleInt(x, y, w, h)))
+            self._last_input_rect = key
+
+    def _sync_chat_pill_tick(self, _widget, _frame_clock, _user_data=None):
+        if getattr(self, "chat_bar", None) is None:
+            return GLib.SOURCE_CONTINUE
+        hidden = getattr(self, "overlay_hidden", False)
+        show = (self.impact_done or self.api_key_mode) and (not self.is_closing) and (not hidden)
+        if self.chat_bar.get_visible() != show:
+            self.chat_bar.set_visible(show)
+        margin = getattr(self, "_last_chat_margin", 86)
+        if show:
+            base_y = self.drop_y + 40.0
+            cap = str(getattr(self, "caption", "") or "").strip()
+            if cap:
+                lines = min(5, max(1, math.ceil(len(cap) / 44.0)))
+                target_y = base_y + 16.0 + lines * 22.0
+            else:
+                target_y = base_y
+            target_y = clamp(target_y, 64.0, float(self.CANVAS_H - 42))
+            self._chat_y = lerp(getattr(self, "_chat_y", target_y), target_y, 0.25)
+            margin = int(round(self._chat_y))
+            if margin != getattr(self, "_last_chat_margin", -1):
+                if self.from_top:
+                    self.chat_bar.set_margin_top(margin)
+                else:
+                    self.chat_bar.set_margin_bottom(margin)
+                self._last_chat_margin = margin
+        self._update_hud_input_region(show, margin)
+        return GLib.SOURCE_CONTINUE
+    def _emit_event(self, payload):
+        try:
+            sys.stdout.write(json.dumps(payload) + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _release_keyboard_focus(self):
+        if self.hud_win is None:
+            return
+        LayerShell.set_keyboard_mode(self.hud_win, LayerShell.KeyboardMode.NONE)
+        def _restore():
+            if self.hud_win is not None and not self.api_key_mode:
+                LayerShell.set_keyboard_mode(self.hud_win, LayerShell.KeyboardMode.ON_DEMAND)
+            return False
+        GLib.timeout_add(75, _restore)
+
+    def set_backend_mode(self, mode, detail=""):
+        self.backend_mode = "cloud" if mode == "cloud" else "local"
+        if hasattr(self, "mode_btn") and self.mode_btn is not None:
+            if self.backend_mode == "cloud":
+                tag = f"CLOUD · {detail}" if detail else "CLOUD"
+                self.mode_btn.set_label(tag.upper()[:18])
+                self.mode_btn.add_css_class("cloud")
+            else:
+                self.mode_btn.set_label("LOCAL")
+                self.mode_btn.remove_css_class("cloud")
+        return False
+
+    def enter_api_key_mode(self, prompt_msg=""):
+        self.api_key_mode = True
+        if hasattr(self, "chat_bar") and self.chat_bar is not None:
+            self.chat_bar.set_visible(True)
+            self.chat_bar.add_css_class("api-key")
+        if hasattr(self, "mode_btn") and self.mode_btn is not None:
+            self.mode_btn.set_label("API KEY")
+            self.mode_btn.add_css_class("cloud")
+        if hasattr(self, "send_btn") and self.send_btn is not None:
+            self.send_btn.set_label("Save")
+        if hasattr(self, "stop_btn") and self.stop_btn is not None:
+            self.stop_btn.set_label("Cancel")
+        if hasattr(self, "chat_entry") and self.chat_entry is not None:
+            self.chat_entry.set_text("")
+            self.chat_entry.set_visibility(False)
+            self.chat_entry.set_placeholder_text(prompt_msg or "Paste API key & press Enter (Esc to cancel)")
+            LayerShell.set_keyboard_mode(self.hud_win, LayerShell.KeyboardMode.EXCLUSIVE)
+            self.chat_entry.grab_focus()
+        return False
+
+    def exit_api_key_mode(self):
+        self.api_key_mode = False
+        if hasattr(self, "chat_bar") and self.chat_bar is not None:
+            self.chat_bar.remove_css_class("api-key")
+        if hasattr(self, "send_btn") and self.send_btn is not None:
+            self.send_btn.set_label("Go")
+        if hasattr(self, "stop_btn") and self.stop_btn is not None:
+            self.stop_btn.set_label("Stop")
+        if hasattr(self, "chat_entry") and self.chat_entry is not None:
+            self.chat_entry.set_text("")
+            self.chat_entry.set_visibility(True)
+            self.chat_entry.set_placeholder_text("Ask or interrupt Navya...")
+        self._release_keyboard_focus()
+        return False
+
+    def _on_entry_key(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            if self.api_key_mode:
+                self.exit_api_key_mode()
+                self._emit_event({"event": "api_key_cancel"})
+            else:
+                self.chat_entry.set_text("")
+                self._release_keyboard_focus()
+            return True
+        return False
+
+    def _on_chat_submit(self, _widget):
+        txt = self.chat_entry.get_text().strip()
+        self.chat_entry.set_text("")
+        if self.api_key_mode:
+            self.exit_api_key_mode()
+            if txt:
+                self._emit_event({"event": "api_key", "key": txt})
+            else:
+                self._emit_event({"event": "api_key_cancel"})
+            return
+        self._release_keyboard_focus()
+        if txt:
+            self._emit_event({"event": "chat", "text": txt})
+
+    def _on_mode_click(self, _widget):
+        self._emit_event({"event": "toggle_mode"})
+
+    def _on_stop_click(self, _widget):
+        if self.api_key_mode:
+            self.exit_api_key_mode()
+            self._emit_event({"event": "api_key_cancel"})
+            return
+        self._emit_event({"event": "stop"})
 
     def read_stdin(self):
         for line in sys.stdin:
@@ -683,6 +912,8 @@ class NavyaHUD(Gtk.Application):
                 msg = json.loads(line)
                 cmd = msg.get("cmd")
                 if cmd == "quit":
+                    if hasattr(self, "chat_bar") and self.chat_bar is not None:
+                        GLib.idle_add(self.chat_bar.set_visible, False)
                     GLib.idle_add(self.set_state, "closing", "", None, "")
                     return
                 if cmd == "hide_overlay":
@@ -690,6 +921,15 @@ class NavyaHUD(Gtk.Application):
                     continue
                 if cmd == "show_overlay":
                     GLib.idle_add(self.set_overlay_visible, True)
+                    continue
+                if cmd == "set_mode":
+                    GLib.idle_add(self.set_backend_mode, msg.get("mode", "local"), msg.get("detail", ""))
+                    continue
+                if cmd == "prompt_api_key":
+                    GLib.idle_add(self.enter_api_key_mode, msg.get("message", ""))
+                    continue
+                if cmd == "cancel_api_key":
+                    GLib.idle_add(self.exit_api_key_mode)
                     continue
                 GLib.idle_add(
                     self.set_state,

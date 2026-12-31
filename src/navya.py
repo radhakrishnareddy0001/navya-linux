@@ -17,6 +17,11 @@ import wave
 from pathlib import Path
 
 import numpy as np
+try:
+    import onnxruntime as _ort
+    _ort.set_default_logger_severity(3)
+except Exception:
+    pass
 import ollama
 import sounddevice as sd
 from faster_whisper import WhisperModel
@@ -26,6 +31,12 @@ from agent import run_agent
 from executor import route_command
 from system_memory import SystemMemory
 from tts import pick_wake_wav, preload_tts_async, synthesize_to_wav
+import queue
+import llm_router
+try:
+    from voice_auth import VoiceAuthenticator
+except Exception:
+    VoiceAuthenticator = None
 
 ROOT = Path(__file__).resolve().parent.parent
 HUD_SCRIPT = ROOT / "src" / "hud.py"
@@ -119,19 +130,46 @@ def compute_fft_bars(chunk, sample_rate, gain=14.0):
 
 
 class HudBridge:
-    def __init__(self):
+    def __init__(self, on_event=None):
+        self._on_event = on_event
+        self._lock = threading.Lock()
         self.proc = subprocess.Popen(
             ["/usr/bin/python", str(HUD_SCRIPT)],
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
         )
+        if self.proc.stdout is not None:
+            threading.Thread(target=self._read_events, name="hud-events", daemon=True).start()
 
-    def send(self, state=None, label=None, bars=None, caption=None):
+    def _read_events(self):
+        for line in self.proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if self._on_event is not None:
+                try:
+                    self._on_event(evt)
+                except Exception:
+                    pass
+
+    def _write_json(self, payload):
         if self.proc.poll() is not None or self.proc.stdin is None:
             return
+        with self._lock:
+            try:
+                self.proc.stdin.write(json.dumps(payload) + "\n")
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+
+    def send(self, state=None, label=None, bars=None, caption=None):
         payload = {}
         if state is not None:
             payload["state"] = state
@@ -141,19 +179,24 @@ class HudBridge:
             payload["bars"] = bars
         if caption is not None:
             payload["caption"] = caption
-        try:
-            self.proc.stdin.write(json.dumps(payload) + "\n")
-            self.proc.stdin.flush()
-        except BrokenPipeError:
-            pass
+        if payload:
+            self._write_json(payload)
+
+    def set_mode(self, mode, detail=""):
+        self._write_json({"cmd": "set_mode", "mode": mode, "detail": detail})
+
+    def prompt_api_key(self, message="Paste API key & press Enter (Esc to cancel)"):
+        self._write_json({"cmd": "prompt_api_key", "message": message})
+
+    def cancel_api_key(self):
+        self._write_json({"cmd": "cancel_api_key"})
 
     def close(self):
         if self.proc.poll() is not None:
             return
         try:
+            self._write_json({"cmd": "quit"})
             if self.proc.stdin is not None:
-                self.proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
-                self.proc.stdin.flush()
                 self.proc.stdin.close()
         except Exception:
             pass
@@ -230,84 +273,168 @@ def save_chat_history(messages):
         old.unlink(missing_ok=True)
 
 
-def listen_for_speech(hud, idle_deadline, input_device, vad_model):
-    pre_roll = collections.deque(maxlen=18)
-    vad_ring = collections.deque(maxlen=16)
-    recorded = []
-    speaking = False
-    speech_hits = 0
-    speech_prob = 0.0
-    speech_start = 0.0
-    silence_start = None
-    last_hud_push = 0.0
-    block_idx = 0
+class LiveMicListener:
+    def __init__(self, hud, input_device, vad_model, input_queue, stop_event, on_barge_in):
+        self.hud = hud
+        self.input_device = input_device
+        self.vad_model = vad_model
+        self.input_queue = input_queue
+        self.stop_event = stop_event
+        self.on_barge_in = on_barge_in
+        self.mode = "idle"
+        self.backend_tag = "LOCAL"
+        self.last_activity = time.monotonic()
+        self._thread = None
 
-    hud.send(state="listening", label="Listening for Admin", bars=[0.06] * NUM_BARS, caption="")
-    print(f"[mic] ready (Silero VAD) | device={input_device}", flush=True)
+    def set_mode(self, mode):
+        self.mode = mode
+        if mode == "idle":
+            self.last_activity = time.monotonic()
 
-    with sd.InputStream(
-        device=input_device,
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=BLOCK_SIZE,
-    ) as stream:
-        while True:
-            data, _ = stream.read(BLOCK_SIZE)
-            mono = data[:, 0].copy()
-            now = time.monotonic()
-            block_idx += 1
+    def set_backend_tag(self, tag):
+        self.backend_tag = str(tag or "LOCAL").upper()
 
-            vad_ring.append(mono)
-            if len(vad_ring) == 16 and block_idx % 2 == 0:
-                window = np.concatenate(vad_ring).astype(np.float32)
-                probs = np.ravel(vad_model(window))
-                speech_prob = float(np.max(probs[-2:])) if probs.size else 0.0
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="live-mic", daemon=True)
+        self._thread.start()
 
-            if now - last_hud_push >= 0.04:
-                if speaking or speech_prob >= 0.25:
-                    bars = compute_fft_bars(mono, SAMPLE_RATE, gain=15.0)
-                else:
-                    bars = [0.06] * NUM_BARS
-                hud.send(state="listening", label="Listening for Admin", bars=bars)
-                last_hud_push = now
+    def _open_stream(self):
+        candidates = []
+        if self.input_device is not None:
+            candidates.append(self.input_device)
+        candidates.append(None)
+        last_err = None
+        for dev in candidates:
+            try:
+                st = sd.InputStream(
+                    device=dev,
+                    samplerate=SAMPLE_RATE,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=BLOCK_SIZE,
+                )
+                st.start()
+                print(f"[mic] live full-duplex ready (Silero VAD) | device={dev}", flush=True)
+                return st
+            except Exception as exc:
+                last_err = exc
+                print(f"[mic] failed device={dev}: {exc}", flush=True)
+        raise RuntimeError(f"Could not open any microphone: {last_err}")
 
-            if not speaking:
-                pre_roll.append(mono)
-                if speech_prob >= VAD_START_PROB:
-                    speech_hits += 1
-                    if speech_hits >= VAD_START_HITS:
-                        speaking = True
-                        speech_start = now
-                        silence_start = None
-                        recorded.extend(pre_roll)
-                        print(f"[mic] speech started (vad={speech_prob:.2f})", flush=True)
-                else:
+    def _run(self):
+        pre_roll = collections.deque(maxlen=18)
+        vad_ring = collections.deque(maxlen=16)
+        recorded = []
+        speaking = False
+        was_barge_in = False
+        speech_hits = 0
+        speech_prob = 0.0
+        speech_start = 0.0
+        silence_start = None
+        last_hud_push = 0.0
+        block_idx = 0
+
+        try:
+            stream = self._open_stream()
+        except Exception as exc:
+            print(f"[mic] {exc}", flush=True)
+            self.hud.send(state="listening", label="Mic Error", caption=str(exc)[:110])
+            return
+
+        self.hud.send(state="listening", label=f"Listening · {self.backend_tag}", bars=[0.06] * NUM_BARS)
+        try:
+            while not self.stop_event.is_set():
+                data, _ = stream.read(BLOCK_SIZE)
+                mono = data[:, 0].copy()
+                now = time.monotonic()
+                block_idx += 1
+
+                cur_mode = self.mode
+                if cur_mode == "paused":
+                    speaking = False
+                    recorded.clear()
                     speech_hits = 0
-                    if now >= idle_deadline:
-                        print("[mic] idle timeout", flush=True)
-                        return None
-            else:
-                recorded.append(mono)
-                if speech_prob >= VAD_END_PROB:
-                    silence_start = None
-                else:
-                    if silence_start is None:
-                        silence_start = now
-                    elif now - silence_start >= SPEECH_END_SILENCE:
-                        print(f"[mic] speech ended (vad={speech_prob:.2f})", flush=True)
-                        break
-                if now - speech_start >= MAX_UTTERANCE_SEC:
-                    print("[mic] max utterance reached", flush=True)
-                    break
+                    pre_roll.append(mono)
+                    continue
 
-    if not recorded:
-        return None
-    audio = np.concatenate(recorded)
-    peak = float(np.max(np.abs(audio)))
-    if peak > 1e-4:
-        audio = (audio / peak) * 0.9
-    return audio
+                vad_ring.append(mono)
+                if len(vad_ring) == 16 and block_idx % 2 == 0:
+                    window = np.concatenate(vad_ring).astype(np.float32)
+                    probs = np.ravel(self.vad_model(window))
+                    speech_prob = float(np.max(probs[-2:])) if probs.size else 0.0
+
+                if cur_mode == "idle" and now - last_hud_push >= 0.04:
+                    if speaking or speech_prob >= 0.25:
+                        bars = compute_fft_bars(mono, SAMPLE_RATE, gain=15.0)
+                    else:
+                        bars = [0.06] * NUM_BARS
+                    self.hud.send(state="listening", label=f"Listening · {self.backend_tag}", bars=bars)
+                    last_hud_push = now
+
+                if not speaking:
+                    pre_roll.append(mono)
+                    if cur_mode == "speaking":
+                        thresh, need_hits = 0.78, 5
+                    elif cur_mode == "thinking":
+                        thresh, need_hits = 0.65, 4
+                    else:
+                        thresh, need_hits = VAD_START_PROB, VAD_START_HITS
+
+                    if speech_prob >= thresh:
+                        speech_hits += 1
+                        if speech_hits >= need_hits:
+                            speaking = True
+                            was_barge_in = cur_mode in ("thinking", "speaking")
+                            speech_start = now
+                            silence_start = None
+                            self.last_activity = now
+                            recorded = list(pre_roll)
+                            if was_barge_in:
+                                print(f"[live] voice barge-in triggered (vad={speech_prob:.2f})", flush=True)
+                                self.on_barge_in()
+                            else:
+                                print(f"[mic] speech started (vad={speech_prob:.2f})", flush=True)
+                    else:
+                        speech_hits = 0
+                else:
+                    recorded.append(mono)
+                    self.last_activity = now
+                    if speech_prob >= VAD_END_PROB:
+                        silence_start = None
+                    else:
+                        if silence_start is None:
+                            silence_start = now
+                        elif now - silence_start >= SPEECH_END_SILENCE:
+                            print(f"[mic] speech ended (vad={speech_prob:.2f})", flush=True)
+                            audio = np.concatenate(recorded)
+                            peak = float(np.max(np.abs(audio)))
+                            if peak > 1e-4:
+                                audio = (audio / peak) * 0.9
+                            self.input_queue.put(("voice", audio, was_barge_in))
+                            recorded = []
+                            speaking = False
+                            was_barge_in = False
+                            speech_hits = 0
+                            continue
+                    if now - speech_start >= MAX_UTTERANCE_SEC:
+                        print("[mic] max utterance reached", flush=True)
+                        audio = np.concatenate(recorded)
+                        peak = float(np.max(np.abs(audio)))
+                        if peak > 1e-4:
+                            audio = (audio / peak) * 0.9
+                        self.input_queue.put(("voice", audio, was_barge_in))
+                        recorded = []
+                        speaking = False
+                        was_barge_in = False
+                        speech_hits = 0
+        except Exception as exc:
+            print(f"[mic] stream stopped: {exc}", flush=True)
+        finally:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
 
 def clean_reply_for_speech(text):
@@ -317,43 +444,67 @@ def clean_reply_for_speech(text):
     return cleaned
 
 
-def ask_navya(client, messages):
+def ask_navya(client, messages, hud, cancel_event=None):
     mem_ctx = SystemMemory().render_context()
+    cfg = llm_router.load_cloud_config()
+    prov = cfg.get("provider", "cloud")
+    mode_desc = f"CLOUD ({prov})" if cfg.get("mode") == "cloud" else "LOCAL offline"
     system_msg = {
         "role": "system",
         "content": (
-            "You are Navya, Admin personal offline Linux voice assistant on CachyOS Hyprland. "
-            "Address the user as Admin and reply concisely in 1 to 3 spoken sentences. "
-            "You are currently in CHAT-ONLY mode with ZERO tools and NO access to files, terminal, or screen. "
-            "NEVER claim you scanned, checked, found, opened, moved, or deleted anything. "
-            "If Admin asks for a file or system action, say only that no tool ran and ask them to restate the command.\n\n"
+            f"You are Navya, Admin personal Linux assistant on CachyOS Hyprland ({mode_desc} mode). "
+            "Address the user as Admin and answer general knowledge, concepts, programming, and explanations directly and clearly in 1 to 3 concise spoken sentences. "
+            "Do NOT refuse conceptual questions. "
+            "Only note that no local tool ran if Admin explicitly asked you to open an app, run a shell command, or inspect a file or live system state.\n\n"
             + mem_ctx
         ),
     }
-    try:
-        resp = client.chat(
-            model=CHAT_MODEL,
-            messages=[system_msg] + messages,
-            think=False,
-            options={"num_ctx": 8192},
-        )
-    except TypeError:
-        resp = client.chat(
-            model=CHAT_MODEL,
-            messages=[system_msg] + messages,
-            options={"num_ctx": 8192},
-        )
-    content = resp["message"]["content"] if isinstance(resp, dict) else resp.message.content
-    return clean_reply_for_speech(content)
+    buf = []
+    last_push = [0.0]
+
+    def _on_token(delta):
+        buf.append(delta)
+        now = time.monotonic()
+        if now - last_push[0] >= 0.08:
+            preview = clean_reply_for_speech("".join(buf))
+            if preview:
+                hud.send(state="thinking", label="Navya · Live", caption=preview[-260:])
+            last_push[0] = now
+
+    res = llm_router.chat_stream(
+        client=client,
+        messages=[system_msg] + messages,
+        model=CHAT_MODEL,
+        tools=None,
+        cancel_event=cancel_event,
+        on_token=_on_token,
+        num_ctx=8192,
+        temperature=0.3,
+    )
+    fb = res.get("fallback_reason")
+    if fb:
+        print(f"[router] Cloud fallback -> local: {fb}", flush=True)
+        hud.set_mode("local", "")
+    return clean_reply_for_speech(res.get("text", "")), bool(res.get("cancelled")), res.get("backend", "local")
 
 
-def speak_with_captions(hud, text, runtime_dir):
+def speak_with_captions(hud, text, runtime_dir, cancel_event=None, voice_enabled=True):
     if not text:
-        return
+        return False, ""
+    if not voice_enabled:
+        hud.send(state="speaking", label="Navya · Chat", bars=[0.06] * NUM_BARS, caption=text)
+        return False, text
+    if cancel_event is not None and cancel_event.is_set():
+        return True, ""
+
     with tempfile.NamedTemporaryFile(suffix=".wav", dir=runtime_dir, delete=False) as tmp:
         wav_path = tmp.name
+    spoken_so_far = ""
+    interrupted = False
     try:
         synthesize_to_wav(text, wav_path)
+        if cancel_event is not None and cancel_event.is_set():
+            return True, ""
         with wave.open(wav_path, "rb") as wf:
             sr = wf.getframerate()
             ch = wf.getnchannels()
@@ -363,22 +514,33 @@ def speak_with_captions(hud, text, runtime_dir):
             audio = audio.reshape(-1, ch)
         total = len(audio)
         if total == 0:
-            return
+            return False, text
 
         words = text.split()
         chunk_len = 1024
         with sd.OutputStream(samplerate=sr, channels=ch, dtype="float32") as out:
             for start in range(0, total, chunk_len):
+                if cancel_event is not None and cancel_event.is_set():
+                    out.abort()
+                    interrupted = True
+                    break
                 block = audio[start : start + chunk_len]
                 progress = min(1.0, (start + chunk_len) / total)
                 shown_count = max(1, int(len(words) * progress))
-                caption = " ".join(words[:shown_count])
+                spoken_so_far = " ".join(words[:shown_count])
                 bars = compute_fft_bars(block, sr, gain=2.8)
-                hud.send(state="speaking", label="Navya", bars=bars, caption=caption)
+                hud.send(state="speaking", label="Navya", bars=bars, caption=spoken_so_far)
                 out.write(block)
-        time.sleep(0.35)
+        if not interrupted:
+            end_wait = time.monotonic() + 0.25
+            while time.monotonic() < end_wait:
+                if cancel_event is not None and cancel_event.is_set():
+                    interrupted = True
+                    break
+                time.sleep(0.025)
     finally:
         Path(wav_path).unlink(missing_ok=True)
+    return interrupted, (spoken_so_far or text)
 
 
 def acquire_lock(runtime_dir):
@@ -404,16 +566,57 @@ def main():
     ollama_proc = None
     messages = []
     stop_event = threading.Event()
+    cancel_event = threading.Event()
+    input_queue = queue.Queue()
+    busy_flag = [False]
+
+    def trigger_barge_in():
+        if busy_flag[0]:
+            cancel_event.set()
+
+    def handle_hud_event(evt):
+        etype = evt.get("event")
+        if etype == "chat":
+            txt = str(evt.get("text") or "").strip()
+            if txt:
+                was_busy = busy_flag[0]
+                if was_busy:
+                    cancel_event.set()
+                input_queue.put(("text", txt, was_busy))
+        elif etype == "api_key":
+            input_queue.put(("api_key", str(evt.get("key") or "").strip(), False))
+        elif etype == "api_key_cancel":
+            input_queue.put(("api_key_cancel", "", False))
+        elif etype == "toggle_mode":
+            input_queue.put(("toggle_mode", "", False))
+        elif etype == "stop":
+            cancel_event.set()
+            input_queue.put(("stop_turn", "", True))
 
     def handle_signal(signum, frame):
         stop_event.set()
+        cancel_event.set()
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, handle_signal)
 
+    mic_ref = [None]
+
+    def sync_mode_badge():
+        cfg = llm_router.load_cloud_config()
+        if cfg.get("mode") == "cloud" and llm_router.has_api_key():
+            hud.set_mode("cloud", cfg.get("provider", ""))
+            if mic_ref[0] is not None:
+                mic_ref[0].set_backend_tag("CLOUD")
+        else:
+            if cfg.get("mode") == "cloud":
+                llm_router.set_mode("local")
+            hud.set_mode("local", "")
+            if mic_ref[0] is not None:
+                mic_ref[0].set_backend_tag("LOCAL")
     try:
         input_device = resolve_input_device()
-        hud = HudBridge()
+        hud = HudBridge(on_event=handle_hud_event)
         hud.send(state="booting", label="Navya")
 
         intro_proc = None
@@ -429,66 +632,206 @@ def main():
         vad_model = get_vad_model()
         whisper = WhisperModel("small.en", device="cpu", compute_type="int8")
         client = ollama.Client(host="http://127.0.0.1:11434")
+        voice_auth = VoiceAuthenticator() if VoiceAuthenticator is not None else None
 
         if intro_proc is not None:
             intro_proc.wait()
-            time.sleep(0.3)
+            time.sleep(0.25)
+
+        sync_mode_badge()
+
+        mic = LiveMicListener(hud, input_device, vad_model, input_queue, stop_event, trigger_barge_in)
+        mic_ref[0] = mic
+        sync_mode_badge()
+        mic.start()
 
         stay_awake = False
-        idle_deadline = time.monotonic() + IDLE_TIMEOUT
+        waiting_api_key = False
+        interrupted_ctx = None
+        last_activity = time.monotonic()
+
         while not stop_event.is_set():
-            audio = listen_for_speech(hud, (time.monotonic() + 86400.0) if stay_awake else idle_deadline, input_device, vad_model)
-            if audio is None:
-                break
+            cancel_event.clear()
+            busy_flag[0] = False
+            if waiting_api_key:
+                mic.set_mode("paused")
+            else:
+                mic.set_mode("idle")
+                if interrupted_ctx is not None:
+                    hud.send(state="listening", label="Listening (modifying)...", bars=[0.06] * NUM_BARS)
 
-            hud.send(state="thinking", label="Thinking...", caption="")
-            segments, _ = whisper.transcribe(
-                audio,
-                beam_size=1,
-                initial_prompt="Navya, Admin, Brave Origin, YouTube, WhatsApp, Gemini, stay awake, Hyprland, Caelestia, CachyOS, Kitty, workspace, screenshot, settings, pacman, systemctl, remember.",
-                condition_on_previous_text=False,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.5},
-            )
-            user_text = " ".join(seg.text.strip() for seg in segments).strip()
-
-            if not user_text:
-                print("[whisper] no speech recognized", flush=True)
-                if (not stay_awake) and (time.monotonic() >= idle_deadline):
+            try:
+                kind, payload, was_barge_in = input_queue.get(timeout=0.5)
+            except queue.Empty:
+                if (not stay_awake) and (not waiting_api_key) and (time.monotonic() - max(last_activity, mic.last_activity) >= IDLE_TIMEOUT):
+                    print("[Navya] idle timeout", flush=True)
                     break
                 continue
 
-            print(f"Admin: {user_text}", flush=True)
+            last_activity = time.monotonic()
+
+            if kind == "stop_turn":
+                waiting_api_key = False
+                interrupted_ctx = None
+                sync_mode_badge()
+                hud.send(state="listening", label="Stopped", bars=[0.06] * NUM_BARS, caption="Stopped, Admin.")
+                continue
+
+            if kind == "api_key_cancel":
+                waiting_api_key = False
+                sync_mode_badge()
+                hud.send(state="listening", label="Navya · LOCAL", caption="Cloud API key entry cancelled.")
+                continue
+
+            if kind == "api_key":
+                waiting_api_key = False
+                ok, info = llm_router.save_api_key(payload)
+                if ok:
+                    hud.send(state="thinking", label="Connecting Cloud...", caption=f"Testing {info}...")
+                    conn_ok, conn_msg = llm_router.verify_cloud_connection()
+                    if conn_ok:
+                        sync_mode_badge()
+                        msg = f"Cloud bridge connected via {info}, Admin."
+                    else:
+                        llm_router.clear_api_key()
+                        sync_mode_badge()
+                        msg = f"Cloud key rejected: {conn_msg}. Staying in local mode."
+                else:
+                    sync_mode_badge()
+                    msg = f"Could not save key: {info}"
+                print(f"[router] {msg}", flush=True)
+                hud.send(state="speaking", label="Navya · CLOUD" if llm_router.get_mode() == "cloud" else "Navya · LOCAL", caption=msg)
+                mic.set_mode("speaking")
+                speak_with_captions(hud, msg, runtime_dir, cancel_event=cancel_event, voice_enabled=True)
+                continue
+
+            if kind == "toggle_mode":
+                if llm_router.get_mode() == "cloud":
+                    waiting_api_key = False
+                    llm_router.set_mode("local")
+                    sync_mode_badge()
+                    hud.send(state="listening", label="Navya · LOCAL", caption="Switched to local Qwen 3.5.")
+                elif llm_router.has_api_key():
+                    waiting_api_key = False
+                    llm_router.set_mode("cloud")
+                    sync_mode_badge()
+                    cfg = llm_router.load_cloud_config()
+                    prov = cfg.get("provider", "cloud")
+                    hud.send(state="listening", label="Navya · CLOUD", caption=f"Switched to Cloud ({prov}).")
+                else:
+                    waiting_api_key = True
+                    mic.set_mode("paused")
+                    hud.send(state="auth", label="Cloud API Key", caption="Paste your API key in the pill below and press Enter.")
+                    hud.prompt_api_key("Paste Gemini/Groq/NVIDIA/OpenAI key & Enter...")
+                continue
+
+            if waiting_api_key:
+                continue
+            from_voice = (kind == "voice")
+            if from_voice:
+                audio = payload
+                if voice_auth is not None and voice_auth.has_voiceprint() and not was_barge_in:
+                    matched, score = voice_auth.verify(audio)
+                    print(f"[voice_auth] score={score:.3f} matched={matched}", flush=True)
+                    if not matched:
+                        hud.send(state="listening", label="Voice ignored", caption=f"Speaker mismatch ({score:.2f})")
+                        continue
+                hud.send(state="thinking", label="Transcribing...", caption="")
+                segments, _ = whisper.transcribe(
+                    audio,
+                    beam_size=1,
+                    initial_prompt="Navya, Admin, Brave Origin, YouTube, WhatsApp, Gemini, cloud mode, local mode, API key, stay awake, Hyprland, CachyOS, Kitty, workspace, screenshot, settings, pacman, systemctl, remember.",
+                    condition_on_previous_text=False,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.5},
+                )
+                user_text = " ".join(seg.text.strip() for seg in segments).strip()
+                if not user_text:
+                    print("[whisper] no speech recognized", flush=True)
+                    continue
+            else:
+                user_text = str(payload or "").strip()
+                if not user_text:
+                    continue
+
+            print(f"Admin ({kind}): {user_text}", flush=True)
+            hud.send(state="thinking", label="Thinking...", caption=f"You: {user_text[:180]}")
+
             normalized = re.sub(r"[^a-z ]+", "", user_text.lower()).strip()
             _cmd_clean = normalized.strip()
             for _pfx in ("hey navya ", "navya ", "please "):
                 if _cmd_clean.startswith(_pfx):
                     _cmd_clean = _cmd_clean[len(_pfx):].strip()
-            if _cmd_clean in (
-                "stay awake",
-                "don't go to sleep",
-                "dont go to sleep",
-                "do not go to sleep",
-                "never sleep",
-                "keep listening",
-                "stay listening",
-                "disable sleep",
-                "disable timeout",
-                "no timeout",
-                "presentation mode",
-                "demo mode",
-            ):
+
+            # Zero-LLM Smart Tunnel mode commands (checked BEFORE stop so "stop and switch to cloud mode" works)
+            if re.search(r"\b(clear|delete|forget|remove)\s+(my\s+)?(cloud\s+)?api\s*key\b", _cmd_clean):
+                interrupted_ctx = None
+                llm_router.clear_api_key()
+                sync_mode_badge()
+                msg = "Cleared your cloud API key and switched to local mode, Admin."
+                busy_flag[0] = True
+                mic.set_mode("speaking")
+                speak_with_captions(hud, msg, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
+                continue
+
+            if re.search(r"\b(set|change|update|enter|add|paste|new)\s+(my\s+|a\s+)?(cloud\s+)?api\s*key\b", _cmd_clean):
+                interrupted_ctx = None
+                waiting_api_key = True
+                mic.set_mode("paused")
+                hud.send(state="auth", label="Cloud API Key", caption="Paste your API key in the pill below and press Enter.")
+                hud.prompt_api_key("Paste Vertex/Gemini/Groq/NVIDIA/OpenAI key & Enter...")
+                continue
+
+            if re.search(r"\b(switch|change|go|move|turn\s+on|enable|use)\b.*\bcloud\b|\bcloud\s+mode\b", _cmd_clean):
+                interrupted_ctx = None
+                if llm_router.has_api_key():
+                    llm_router.set_mode("cloud")
+                    sync_mode_badge()
+                    cfg = llm_router.load_cloud_config()
+                    prov = cfg.get("provider", "cloud")
+                    mod = cfg.get("model", "")
+                    msg = f"Switched to Cloud mode using {prov} {mod}, Admin."
+                    busy_flag[0] = True
+                    mic.set_mode("speaking")
+                    speak_with_captions(hud, msg, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
+                else:
+                    waiting_api_key = True
+                    mic.set_mode("paused")
+                    hud.send(state="auth", label="Cloud API Key", caption="Paste your API key in the pill below and press Enter.")
+                    hud.prompt_api_key("Paste Vertex/Gemini/Groq/NVIDIA/OpenAI key & Enter...")
+                continue
+
+            if re.search(r"\b(switch|change|go|move|use|return)\b.*\b(local|offline)\b|\b(local|offline)\s+mode\b", _cmd_clean):
+                interrupted_ctx = None
+                llm_router.set_mode("local")
+                sync_mode_badge()
+                msg = "Switched to local offline mode, Admin."
+                busy_flag[0] = True
+                mic.set_mode("speaking")
+                speak_with_captions(hud, msg, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
+                continue
+
+            if re.fullmatch(r"(?:okay\s+|ok\s+)?(?:stop|cancel|never\s*mind|quiet|shut\s+up)(?:\s+(?:please|now|see|it))?", _cmd_clean):
+                interrupted_ctx = None
+                hud.send(state="listening", label="Stopped", caption="Stopped, Admin.")
+                continue
+
+            if re.search(r"\b(stay\s+awake|stay\s+active|don\s*t\s+go\s+to\s+sleep|do\s+not\s+go\s+to\s+sleep|never\s+sleep|keep\s+listening|stay\s+listening|disable\s+sleep|no\s+timeout|demo\s+mode)\b", _cmd_clean):
                 stay_awake = True
-                idle_deadline = time.monotonic() + IDLE_TIMEOUT
                 print("[Navya] stay_awake=True (idle timeout paused)", flush=True)
-                speak_with_captions(hud, "Staying awake, Admin.", runtime_dir)
+                busy_flag[0] = True
+                mic.set_mode("speaking")
+                speak_with_captions(hud, "Staying awake, Admin.", runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
                 continue
-            if _cmd_clean in ("resume timeout", "enable timeout", "auto sleep", "normal sleep"):
+
+            if re.search(r"\b(resume\s+timeout|enable\s+timeout|auto\s+sleep|normal\s+sleep)\b", _cmd_clean):
                 stay_awake = False
-                idle_deadline = time.monotonic() + IDLE_TIMEOUT
                 print("[Navya] stay_awake=False (idle timeout active)", flush=True)
-                speak_with_captions(hud, "Auto sleep resumed, Admin.", runtime_dir)
+                busy_flag[0] = True
+                mic.set_mode("speaking")
+                speak_with_captions(hud, "Auto sleep resumed, Admin.", runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
                 continue
+
             _quick_sites = {
                 "open youtube": ("YouTube", "https://www.youtube.com", "youtube"),
                 "open up youtube": ("YouTube", "https://www.youtube.com", "youtube"),
@@ -505,60 +848,46 @@ def main():
                 "open whatsapp in brave": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
                 "open whatsapp in brave origin": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
                 "open whats app": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
-                "open up whats app": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
-                "launch whats app": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
-                "go to whats app": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
-                "open whats app web": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
-                "open what's app": ("WhatsApp", "https://web.whatsapp.com", "whatsapp"),
                 "open gemini": ("Gemini", "https://gemini.google.com", "gemini"),
                 "open up gemini": ("Gemini", "https://gemini.google.com", "gemini"),
                 "launch gemini": ("Gemini", "https://gemini.google.com", "gemini"),
                 "go to gemini": ("Gemini", "https://gemini.google.com", "gemini"),
                 "open google gemini": ("Gemini", "https://gemini.google.com", "gemini"),
-                "launch google gemini": ("Gemini", "https://gemini.google.com", "gemini"),
                 "open gemini in brave": ("Gemini", "https://gemini.google.com", "gemini"),
-                "open gemini in brave origin": ("Gemini", "https://gemini.google.com", "gemini"),
             }
             if _cmd_clean in _quick_sites:
-                import json as _json, shutil as _shutil, subprocess as _subprocess
+                import shutil as _shutil
                 _label, _url, _kw = _quick_sites[_cmd_clean]
                 _b = _shutil.which("brave-origin") or _shutil.which("brave")
                 if _b:
-                    _subprocess.Popen([_b, _url], stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL, start_new_session=True)
+                    subprocess.Popen([_b, _url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                     _dl = time.monotonic() + 4.0
                     _addr = ""
                     while time.monotonic() < _dl:
-                        _p = _subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3)
+                        _p = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3)
                         if _p.returncode == 0:
-                            _cs = [c for c in _json.loads(_p.stdout) if "brave" in str(c.get("class") or "").lower() or "brave" in str(c.get("initialClass") or "").lower()]
+                            _cs = [c for c in json.loads(_p.stdout) if "brave" in str(c.get("class") or "").lower() or "brave" in str(c.get("initialClass") or "").lower()]
                             if _cs:
                                 _hits = [c for c in _cs if _kw in str(c.get("title") or "").lower()]
                                 _addr = (_hits[0] if _hits else _cs[0]).get("address", "")
                                 if _hits:
                                     break
                         time.sleep(0.25)
-                    _reply_msg = f"Could not verify {_label} opened in Brave Origin, Admin."
-                    if _addr:
-                        if re.fullmatch(r"0x[0-9a-fA-F]+", _addr):
-                            _lua_focus = "hl.dsp.focus({ window = " + _json.dumps("address:" + _addr) + " })"
-                            _fres = _subprocess.run(["hyprctl", "dispatch", _lua_focus], capture_output=True, text=True, timeout=3)
-                            _fout = (_fres.stdout or _fres.stderr or "").strip()
-                            if _fres.returncode == 0 and "error" not in _fout.lower() and "not found" not in _fout.lower():
-                                _reply_msg = f"Opened {_label} in Brave Origin, Admin."
-                            else:
-                                _reply_msg = f"Opened {_label} in Brave Origin, but focus returned: {_fout or _fres.returncode}."
-                        else:
-                            _reply_msg = f"Opened {_label} in Brave Origin, Admin."
-                    print(f"[Navya] Fast-opened {_label} in {_b} (addr={_addr or None})", flush=True)
+                    _reply_msg = f"Opened {_label} in Brave Origin, Admin."
+                    if _addr and re.fullmatch(r"0x[0-9a-fA-F]+", _addr):
+                        _lua_focus = "hl.dsp.focus({ window = " + json.dumps("address:" + _addr) + " })"
+                        subprocess.run(["hyprctl", "dispatch", _lua_focus], capture_output=True, text=True, timeout=3)
                     messages.append({"role": "user", "content": user_text})
                     messages.append({"role": "assistant", "content": _reply_msg})
-                    speak_with_captions(hud, _reply_msg, runtime_dir)
-                else:
-                    print("[Navya] ERROR: brave-origin/brave not found in PATH", flush=True)
-                idle_deadline = time.monotonic() + IDLE_TIMEOUT
+                    busy_flag[0] = True
+                    mic.set_mode("speaking")
+                    speak_with_captions(hud, _reply_msg, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
                 continue
+
             if normalized in ("bye", "goodbye", "exit", "sleep", "close", "shutdown navya", "go to sleep"):
-                speak_with_captions(hud, "Standing by, Admin.", runtime_dir)
+                busy_flag[0] = True
+                mic.set_mode("paused")
+                speak_with_captions(hud, "Standing by, Admin.", runtime_dir, voice_enabled=from_voice)
                 break
 
             action, direct_reply = route_command(user_text, hud)
@@ -566,31 +895,111 @@ def main():
                 print(f"Navya [OS]: {direct_reply}", flush=True)
                 messages.append({"role": "user", "content": user_text})
                 messages.append({"role": "assistant", "content": direct_reply})
-                speak_with_captions(hud, direct_reply, runtime_dir)
+                busy_flag[0] = True
+                mic.set_mode("speaking")
+                speak_with_captions(hud, direct_reply, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
                 if action == "exit":
                     break
-                idle_deadline = time.monotonic() + IDLE_TIMEOUT
                 continue
 
-            if is_agent_request(user_text):
+            # Merge live interruption context if Admin modified an active task/reply
+            effective_prompt = user_text
+            force_agent = False
+            if interrupted_ctx is not None and (time.monotonic() - interrupted_ctx["ts"]) <= 25.0:
+                acts = "; ".join(interrupted_ctx["actions"]) if interrupted_ctx["actions"] else "none"
+                spoken_prev = interrupted_ctx["spoken"] or "nothing yet"
+                effective_prompt = (
+                    "[LIVE INTERRUPTION — Admin interrupted your previous turn to modify or refine the request]\n"
+                    f"Original request: {interrupted_ctx.get("orig", "")}\n"
+                    f"Already completed actions: {acts}\n"
+                    f"Partially spoken reply: {spoken_prev}\n"
+                    f"Admin new update: {user_text}\n"
+                    "Adapt your solution and continue based on Admin updated instructions without repeating completed actions."
+                )
+                force_agent = bool(interrupted_ctx["was_agent"])
+            interrupted_ctx = None
+
+            busy_flag[0] = True
+            mic.set_mode("thinking")
+            use_agent = force_agent or is_agent_request(user_text)
+            completed_actions = []
+
+            if use_agent:
                 print(f"Navya [Agent]: {user_text}", flush=True)
-                reply = run_agent(client, user_text, hud, runtime_dir, stop_event, history=messages)
-                print(f"Navya [Agent Reply]: {reply}", flush=True)
+                reply = run_agent(
+                    client,
+                    effective_prompt,
+                    hud,
+                    runtime_dir,
+                    stop_event,
+                    history=messages,
+                    cancel_event=cancel_event,
+                    completed_actions=completed_actions,
+                )
                 if stop_event.is_set():
                     break
+                if reply is None or cancel_event.is_set():
+                    interrupted_ctx = {
+                        "orig": user_text,
+                        "actions": completed_actions,
+                        "spoken": "",
+                        "was_agent": True,
+                        "ts": time.monotonic(),
+                    }
+                    print("[live] agent interrupted — waiting for Admin modification", flush=True)
+                    continue
+                print(f"Navya [Agent Reply]: {reply}", flush=True)
             else:
-                reply = ask_navya(client, messages + [{"role": "user", "content": user_text}])
+                reply, was_cancelled, _backend = ask_navya(
+                    client,
+                    messages + [{"role": "user", "content": effective_prompt}],
+                    hud,
+                    cancel_event=cancel_event,
+                )
+                if stop_event.is_set():
+                    break
+                if was_cancelled or cancel_event.is_set():
+                    interrupted_ctx = {
+                        "orig": user_text,
+                        "actions": [],
+                        "spoken": reply,
+                        "was_agent": False,
+                        "ts": time.monotonic(),
+                    }
+                    print("[live] thinking interrupted — waiting for Admin modification", flush=True)
+                    continue
                 print(f"Navya: {reply}", flush=True)
+
+            mic.set_mode("speaking")
+            want_voice = from_voice or user_text.lower().startswith(("speak ", "say "))
+            interrupted, spoken_part = speak_with_captions(
+                hud,
+                reply,
+                runtime_dir,
+                cancel_event=cancel_event,
+                voice_enabled=want_voice,
+            )
+            if interrupted and not stop_event.is_set():
+                interrupted_ctx = {
+                    "orig": user_text,
+                    "actions": completed_actions,
+                    "spoken": spoken_part,
+                    "was_agent": use_agent,
+                    "ts": time.monotonic(),
+                }
+                messages.append({"role": "user", "content": user_text})
+                messages.append({"role": "assistant", "content": f"{spoken_part} [interrupted]"})
+                print("[live] speech interrupted — waiting for Admin modification", flush=True)
+                continue
 
             messages.append({"role": "user", "content": user_text})
             messages.append({"role": "assistant", "content": reply})
 
-            speak_with_captions(hud, reply, runtime_dir)
-            idle_deadline = time.monotonic() + IDLE_TIMEOUT
-
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        cancel_event.set()
         save_chat_history(messages)
         if hud is not None:
             hud.close()

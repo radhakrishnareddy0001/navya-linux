@@ -205,6 +205,7 @@ TOKEN_PATTERN = re.compile(
     r"sk-[A-Za-z0-9_-]{16,}"
     r"|nvapi-[A-Za-z0-9_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AQ\.[A-Za-z0-9._-]{16,}"
     r"|gsk_[A-Za-z0-9_-]{16,}"
     r"|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"

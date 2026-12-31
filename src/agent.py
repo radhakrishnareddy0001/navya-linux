@@ -30,7 +30,7 @@ def _truncate_result(text, limit=MAX_TOOL_RESULT_CHARS):
     return raw[:limit] + f" ... [truncated {len(raw) - limit} chars]"
 
 
-def run_agent(client, user_text, hud, runtime_dir, stop_event, history=None):
+def run_agent(client, user_text, hud, runtime_dir, stop_event, history=None, cancel_event=None, completed_actions=None):
     readonly = is_readonly_mode()
     logger = AuditLogger()
     memory = SystemMemory()
@@ -267,30 +267,54 @@ def run_agent(client, user_text, hud, runtime_dir, stop_event, history=None):
                 messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_text})
     final_reply = "Task paused, Admin. Check Downloads/navya_agent_audit.log for details."
+    from llm_router import chat_stream, get_mode
+
+    def _aborted():
+        return (stop_event is not None and stop_event.is_set()) or (cancel_event is not None and cancel_event.is_set())
+
     try:
         for step in range(1, MAX_STEPS + 1):
-            if stop_event is not None and stop_event.is_set():
-                logger.end_session("ABORTED BY ADMIN (SIGTERM)")
-                return "Agent aborted, Admin."
+            if _aborted():
+                if stop_event is not None and stop_event.is_set():
+                    logger.end_session("ABORTED BY ADMIN (SIGTERM)")
+                    return "Agent aborted, Admin."
+                logger.end_session("INTERRUPTED BY ADMIN (LIVE BARGE-IN)")
+                return None
             state["step"] = step
-            hud.send(state="acting", label=f"Acting {step}/{MAX_STEPS}", caption="Planning next step...")
-            resp = client.chat(
-                model=AGENT_MODEL,
+            mode_tag = get_mode().upper()
+            hud.send(state="acting", label=f"Acting {step}/{MAX_STEPS} · {mode_tag}", caption="Planning next step...")
+            res = chat_stream(
+                client=client,
                 messages=messages,
+                model=AGENT_MODEL,
                 tools=tools,
-                think=False,
-                options={
-                    "num_ctx": AGENT_NUM_CTX,
-                    "temperature": 0.2,
-                    "top_p": 0.85,
-                    "presence_penalty": 0.0,
-                },
+                cancel_event=cancel_event if cancel_event is not None else stop_event,
+                num_ctx=AGENT_NUM_CTX,
+                temperature=0.2,
             )
-            msg = resp.message
-            messages.append(msg)
-            tool_calls = getattr(msg, "tool_calls", None) or []
+            if res.get("fallback_reason"):
+                print(f"[router] Cloud fallback -> local: {res.get("fallback_reason")}", flush=True)
+                if hasattr(hud, "set_mode"):
+                    hud.set_mode("local", "")
+            if res.get("cancelled") or _aborted():
+                if stop_event is not None and stop_event.is_set():
+                    logger.end_session("ABORTED BY ADMIN (SIGTERM)")
+                    return "Agent aborted, Admin."
+                logger.end_session("INTERRUPTED BY ADMIN (LIVE BARGE-IN)")
+                return None
+
+            raw_text = res.get("text", "")
+            tool_calls = res.get("tool_calls") or []
+            assistant_msg = {"role": "assistant", "content": raw_text}
+            if tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {"id": tc["id"], "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                    for tc in tool_calls
+                ]
+            messages.append(assistant_msg)
+
             if not tool_calls:
-                spoken = clean_speech(getattr(msg, "content", ""))
+                spoken = clean_speech(raw_text)
                 if state["tool_calls_made"] == 0 and not state["nudged"]:
                     state["nudged"] = True
                     active_win = desktop.get_active_window_info()
@@ -310,19 +334,23 @@ def run_agent(client, user_text, hud, runtime_dir, stop_event, history=None):
                 if state["tool_calls_made"] == 0:
                     active_win = desktop.get_active_window_info()
                     logger.log_step(step, MAX_STEPS, "none", {}, active_win, "TEXT_ONLY", final_reply)
-                    hud.send(state="speaking", label="Navya · NO TOOL", caption=final_reply[:80])
+                    hud.send(state="speaking", label=f"Navya · {res.get("backend", "local").upper()}", caption=final_reply[:80])
                 elif state["last_tool_status"] == "ERROR" and not final_reply.lower().startswith("last step failed"):
                     final_reply = f"Last step failed. {final_reply}"
                 logger.end_session("COMPLETED")
                 return final_reply
 
             for tc in tool_calls:
-                if stop_event is not None and stop_event.is_set():
-                    logger.end_session("ABORTED BY ADMIN (SIGTERM)")
-                    return "Agent aborted, Admin."
+                if _aborted():
+                    if stop_event is not None and stop_event.is_set():
+                        logger.end_session("ABORTED BY ADMIN (SIGTERM)")
+                        return "Agent aborted, Admin."
+                    logger.end_session("INTERRUPTED BY ADMIN (LIVE BARGE-IN)")
+                    return None
                 state["tool_calls_made"] += 1
-                name = tc.function.name
-                args = dict(tc.function.arguments or {})
+                name = tc["name"]
+                args = dict(tc.get("arguments") or {})
+                tc_id = tc.get("id") or f"call_{step}_{state.get("tool_calls_made", 0)}"
                 call_sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=True))
                 fn = tool_map.get(name)
                 if call_sig in state["denied_calls"]:
@@ -339,10 +367,12 @@ def run_agent(client, user_text, hud, runtime_dir, stop_event, history=None):
                             state["denied_calls"].add(call_sig)
                             result = result + " Do not retry this command; inform Admin."
                         elif "Destructive command blocked" in result:
-                            result = result + " Do not retry, search, or work around this block; tell Admin the destructive command was blocked." 
+                            result = result + " Do not retry, search, or work around this block; tell Admin the destructive command was blocked."
+                if completed_actions is not None:
+                    completed_actions.append(f"{name}({json.dumps(args)[:70]}) -> {result[:90]}")
                 if name in ("take_screenshot", "launch_app", "focus_window", "switch_workspace"):
                     state["consecutive_scrolls"] = 0
-                messages.append({"role": "tool", "tool_name": name, "content": result})
+                messages.append({"role": "tool", "tool_name": name, "tool_call_id": tc_id, "content": result})
 
             if state["pending_image"] is not None:
                 messages[:] = [
