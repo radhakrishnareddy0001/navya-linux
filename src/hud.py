@@ -629,8 +629,10 @@ class NavyaHUD(Gtk.Application):
             f".navya-chat-entry:focus {{ background: rgba(255,255,255,0.11); outline: none; box-shadow: none; }}",
             f".navya-mode-btn {{ background: rgba({ar},{ag},{ab},0.18); color: rgb({tr},{tg},{tb}); border: 1px solid rgba({ar},{ag},{ab},0.38); border-radius: 999px; padding: 2px 8px; font-size: 10px; font-weight: 700; min-height: 22px; }}",
             ".navya-mode-btn.cloud { background: rgba(56, 160, 255, 0.28); color: #bfe8ff; border-color: rgba(96, 188, 255, 0.60); }",
-            f".navya-send-btn {{ background: rgba({ar},{ag},{ab},0.30); color: rgb({tr},{tg},{tb}); border: none; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 700; min-height: 22px; }}",
-            f".navya-stop-btn {{ background: rgba(255, 86, 112, 0.22); color: rgb({sr},{sg},{sb}); border: 1px solid rgba(255, 96, 124, 0.36); border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 700; min-height: 22px; }}",
+            f".navya-send-btn {{ background: rgba({ar},{ag},{ab},0.20); color: rgb({tr},{tg},{tb}); border: 1px solid rgba({ar},{ag},{ab},0.35); border-radius: 999px; padding: 0; min-width: 26px; min-height: 26px; }}",
+            f".navya-send-btn:hover {{ background: rgba({ar},{ag},{ab},0.42); color: #ffffff; }}",
+            ".navya-stop-btn { background: rgba(255, 76, 102, 0.16); color: #ff94a8; border: 1px solid rgba(255, 88, 114, 0.36); border-radius: 999px; padding: 0; min-width: 26px; min-height: 26px; }",
+            ".navya-stop-btn:hover { background: rgba(235, 62, 88, 0.48); color: #ffffff; border-color: rgba(255, 110, 132, 0.72); }",
         ])
         css = Gtk.CssProvider()
         css.load_from_string(css_text)
@@ -717,14 +719,17 @@ class NavyaHUD(Gtk.Application):
         click_ctrl.connect("pressed", lambda *_args: self.chat_entry.grab_focus())
         self.chat_entry.add_controller(click_ctrl)
 
-        self.send_btn = Gtk.Button(label="Go")
+        self.send_btn = Gtk.Button()
+        self.send_btn.set_size_request(26, 26)
         self.send_btn.add_css_class("navya-send-btn")
         self.send_btn.connect("clicked", self._on_chat_submit)
+        self._set_btn_icon(self.send_btn, ("go-up-symbolic", "mail-send-symbolic", "go-next-symbolic"), "↑", "Send")
 
-        self.stop_btn = Gtk.Button(label="Stop")
+        self.stop_btn = Gtk.Button()
+        self.stop_btn.set_size_request(26, 26)
         self.stop_btn.add_css_class("navya-stop-btn")
         self.stop_btn.connect("clicked", self._on_stop_click)
-
+        self._set_btn_icon(self.stop_btn, ("system-shutdown-symbolic", "process-stop-symbolic"), "⏻", "Stop Navya")
         self.chat_bar.append(self.mode_btn)
         self.chat_bar.append(self.chat_entry)
         self.chat_bar.append(self.send_btn)
@@ -833,6 +838,20 @@ class NavyaHUD(Gtk.Application):
                 self.mode_btn.remove_css_class("cloud")
         return False
 
+    def _set_btn_icon(self, btn, icon_names, fallback_glyph, tooltip):
+        btn.set_tooltip_text(tooltip)
+        try:
+            theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            for name in icon_names:
+                if theme.has_icon(name):
+                    img = Gtk.Image.new_from_icon_name(name)
+                    img.set_pixel_size(14)
+                    btn.set_child(img)
+                    return
+        except Exception:
+            pass
+        btn.set_label(fallback_glyph)
+
     def enter_api_key_mode(self, prompt_msg=""):
         self.api_key_mode = True
         if hasattr(self, "chat_bar") and self.chat_bar is not None:
@@ -842,9 +861,9 @@ class NavyaHUD(Gtk.Application):
             self.mode_btn.set_label("API KEY")
             self.mode_btn.add_css_class("cloud")
         if hasattr(self, "send_btn") and self.send_btn is not None:
-            self.send_btn.set_label("Save")
+            self._set_btn_icon(self.send_btn, ("object-select-symbolic", "emblem-ok-symbolic"), "✓", "Save API key")
         if hasattr(self, "stop_btn") and self.stop_btn is not None:
-            self.stop_btn.set_label("Cancel")
+            self._set_btn_icon(self.stop_btn, ("window-close-symbolic", "process-stop-symbolic"), "✕", "Cancel")
         if hasattr(self, "chat_entry") and self.chat_entry is not None:
             self.chat_entry.set_text("")
             self.chat_entry.set_visibility(False)
@@ -858,16 +877,15 @@ class NavyaHUD(Gtk.Application):
         if hasattr(self, "chat_bar") and self.chat_bar is not None:
             self.chat_bar.remove_css_class("api-key")
         if hasattr(self, "send_btn") and self.send_btn is not None:
-            self.send_btn.set_label("Go")
+            self._set_btn_icon(self.send_btn, ("go-up-symbolic", "mail-send-symbolic", "go-next-symbolic"), "↑", "Send")
         if hasattr(self, "stop_btn") and self.stop_btn is not None:
-            self.stop_btn.set_label("Stop")
+            self._set_btn_icon(self.stop_btn, ("system-shutdown-symbolic", "process-stop-symbolic"), "⏻", "Stop Navya")
         if hasattr(self, "chat_entry") and self.chat_entry is not None:
             self.chat_entry.set_text("")
             self.chat_entry.set_visibility(True)
             self.chat_entry.set_placeholder_text("Ask or interrupt Navya...")
         self._release_keyboard_focus()
         return False
-
     def _on_entry_key(self, _ctrl, keyval, _keycode, _state):
         if keyval == Gdk.KEY_Escape:
             if self.api_key_mode:
@@ -902,7 +920,10 @@ class NavyaHUD(Gtk.Application):
             self._emit_event({"event": "api_key_cancel"})
             return
         self._emit_event({"event": "stop"})
-
+        if hasattr(self, "chat_bar") and self.chat_bar is not None:
+            self.chat_bar.set_visible(False)
+        self.set_state("closing", "Stopping...", None, "")
+        GLib.timeout_add(1500, lambda: (self.quit(), False)[1])
     def read_stdin(self):
         for line in sys.stdin:
             line = line.strip()

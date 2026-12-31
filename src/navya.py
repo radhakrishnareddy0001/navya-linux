@@ -273,6 +273,29 @@ def save_chat_history(messages):
         old.unlink(missing_ok=True)
 
 
+MIN_AUDIO_PEAK = 0.035
+MIN_AUDIO_RMS = 0.010
+MIN_SPEECH_SEC = 0.35
+POST_SPEECH_COOLDOWN = 0.65
+VOICE_BARGE_IN_ENABLED = os.environ.get("NAVYA_VOICE_BARGE_IN", "0").strip() == "1"
+
+HALLUCINATION_PHRASES = frozenset({
+    "thank you",
+    "thank you very much",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "okay",
+    "ok",
+    "hmm",
+    "uh",
+    "um",
+    "bye",
+    "subtitles by",
+    "subscribe",
+})
+
+
 class LiveMicListener:
     def __init__(self, hud, input_device, vad_model, input_queue, stop_event, on_barge_in):
         self.hud = hud
@@ -284,11 +307,19 @@ class LiveMicListener:
         self.mode = "idle"
         self.backend_tag = "LOCAL"
         self.last_activity = time.monotonic()
+        self.cooldown_until = 0.0
+        self._reset_buffers = False
         self._thread = None
 
     def set_mode(self, mode):
+        prev = self.mode
         self.mode = mode
-        if mode == "idle":
+        if mode in ("speaking", "paused"):
+            self._reset_buffers = True
+        elif mode == "idle":
+            if prev in ("speaking", "paused", "thinking"):
+                self.cooldown_until = time.monotonic() + POST_SPEECH_COOLDOWN
+                self._reset_buffers = True
             self.last_activity = time.monotonic()
 
     def set_backend_tag(self, tag):
@@ -314,15 +345,29 @@ class LiveMicListener:
                     blocksize=BLOCK_SIZE,
                 )
                 st.start()
-                print(f"[mic] live full-duplex ready (Silero VAD) | device={dev}", flush=True)
+                print(f"[mic] live ready (Silero VAD + noise gate) | device={dev}", flush=True)
                 return st
             except Exception as exc:
                 last_err = exc
                 print(f"[mic] failed device={dev}: {exc}", flush=True)
         raise RuntimeError(f"Could not open any microphone: {last_err}")
 
+    def _emit_clip(self, recorded, was_barge_in):
+        if not recorded:
+            return
+        audio = np.concatenate(recorded).astype(np.float32)
+        dur = len(audio) / float(SAMPLE_RATE)
+        peak = float(np.max(np.abs(audio)))
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if dur < MIN_SPEECH_SEC or peak < MIN_AUDIO_PEAK or rms < MIN_AUDIO_RMS:
+            print(f"[mic] dropped noise (dur={dur:.2f}s peak={peak:.4f} rms={rms:.4f})", flush=True)
+            return
+        gain = min(6.0, 0.85 / peak)
+        audio = np.clip(audio * gain, -1.0, 1.0)
+        self.input_queue.put(("voice", audio, was_barge_in))
+
     def _run(self):
-        pre_roll = collections.deque(maxlen=18)
+        pre_roll = collections.deque(maxlen=16)
         vad_ring = collections.deque(maxlen=16)
         recorded = []
         speaking = False
@@ -350,13 +395,24 @@ class LiveMicListener:
                 block_idx += 1
 
                 cur_mode = self.mode
-                if cur_mode == "paused":
+                ignore_audio = (
+                    cur_mode == "paused"
+                    or (cur_mode == "speaking" and not VOICE_BARGE_IN_ENABLED)
+                    or (now < self.cooldown_until)
+                )
+                if self._reset_buffers or ignore_audio:
                     speaking = False
+                    was_barge_in = False
                     recorded.clear()
                     speech_hits = 0
-                    pre_roll.append(mono)
+                    speech_prob = 0.0
+                    silence_start = None
+                    pre_roll.clear()
+                    vad_ring.clear()
+                    self._reset_buffers = False
                     continue
 
+                block_rms = float(np.sqrt(np.mean(mono * mono)))
                 vad_ring.append(mono)
                 if len(vad_ring) == 16 and block_idx % 2 == 0:
                     window = np.concatenate(vad_ring).astype(np.float32)
@@ -364,7 +420,7 @@ class LiveMicListener:
                     speech_prob = float(np.max(probs[-2:])) if probs.size else 0.0
 
                 if cur_mode == "idle" and now - last_hud_push >= 0.04:
-                    if speaking or speech_prob >= 0.25:
+                    if speaking or (speech_prob >= 0.35 and block_rms >= MIN_AUDIO_RMS):
                         bars = compute_fft_bars(mono, SAMPLE_RATE, gain=15.0)
                     else:
                         bars = [0.06] * NUM_BARS
@@ -374,13 +430,13 @@ class LiveMicListener:
                 if not speaking:
                     pre_roll.append(mono)
                     if cur_mode == "speaking":
-                        thresh, need_hits = 0.78, 5
+                        thresh, need_hits, min_rms = 0.85, 6, 0.025
                     elif cur_mode == "thinking":
-                        thresh, need_hits = 0.65, 4
+                        thresh, need_hits, min_rms = 0.72, 4, 0.015
                     else:
-                        thresh, need_hits = VAD_START_PROB, VAD_START_HITS
+                        thresh, need_hits, min_rms = 0.62, 3, MIN_AUDIO_RMS
 
-                    if speech_prob >= thresh:
+                    if speech_prob >= thresh and block_rms >= min_rms:
                         speech_hits += 1
                         if speech_hits >= need_hits:
                             speaking = True
@@ -390,27 +446,23 @@ class LiveMicListener:
                             self.last_activity = now
                             recorded = list(pre_roll)
                             if was_barge_in:
-                                print(f"[live] voice barge-in triggered (vad={speech_prob:.2f})", flush=True)
+                                print(f"[live] voice barge-in triggered (vad={speech_prob:.2f} rms={block_rms:.3f})", flush=True)
                                 self.on_barge_in()
                             else:
-                                print(f"[mic] speech started (vad={speech_prob:.2f})", flush=True)
+                                print(f"[mic] speech started (vad={speech_prob:.2f} rms={block_rms:.3f})", flush=True)
                     else:
                         speech_hits = 0
                 else:
                     recorded.append(mono)
                     self.last_activity = now
-                    if speech_prob >= VAD_END_PROB:
+                    if speech_prob >= VAD_END_PROB and block_rms >= (MIN_AUDIO_RMS * 0.6):
                         silence_start = None
                     else:
                         if silence_start is None:
                             silence_start = now
                         elif now - silence_start >= SPEECH_END_SILENCE:
                             print(f"[mic] speech ended (vad={speech_prob:.2f})", flush=True)
-                            audio = np.concatenate(recorded)
-                            peak = float(np.max(np.abs(audio)))
-                            if peak > 1e-4:
-                                audio = (audio / peak) * 0.9
-                            self.input_queue.put(("voice", audio, was_barge_in))
+                            self._emit_clip(recorded, was_barge_in)
                             recorded = []
                             speaking = False
                             was_barge_in = False
@@ -418,11 +470,7 @@ class LiveMicListener:
                             continue
                     if now - speech_start >= MAX_UTTERANCE_SEC:
                         print("[mic] max utterance reached", flush=True)
-                        audio = np.concatenate(recorded)
-                        peak = float(np.max(np.abs(audio)))
-                        if peak > 1e-4:
-                            audio = (audio / peak) * 0.9
-                        self.input_queue.put(("voice", audio, was_barge_in))
+                        self._emit_clip(recorded, was_barge_in)
                         recorded = []
                         speaking = False
                         was_barge_in = False
@@ -590,9 +638,19 @@ def main():
         elif etype == "toggle_mode":
             input_queue.put(("toggle_mode", "", False))
         elif etype == "stop":
+            print("[Navya] Power button pressed — stopping Navya.", flush=True)
             cancel_event.set()
-            input_queue.put(("stop_turn", "", True))
-
+            stop_event.set()
+            input_queue.put(("shutdown", "", True))
+            def _force_stop_watchdog():
+                time.sleep(2.5)
+                print("[Navya] Force-stopping blocked worker.", flush=True)
+                os._exit(0)
+            threading.Thread(target=_force_stop_watchdog, name="force-stop", daemon=True).start()
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except Exception:
+                pass
     def handle_signal(signum, frame):
         stop_event.set()
         cancel_event.set()
@@ -670,13 +728,8 @@ def main():
 
             last_activity = time.monotonic()
 
-            if kind == "stop_turn":
-                waiting_api_key = False
-                interrupted_ctx = None
-                sync_mode_badge()
-                hud.send(state="listening", label="Stopped", bars=[0.06] * NUM_BARS, caption="Stopped, Admin.")
-                continue
-
+            if kind in ("stop_turn", "shutdown"):
+                break
             if kind == "api_key_cancel":
                 waiting_api_key = False
                 sync_mode_badge()
@@ -730,7 +783,7 @@ def main():
             from_voice = (kind == "voice")
             if from_voice:
                 audio = payload
-                if voice_auth is not None and voice_auth.has_voiceprint() and not was_barge_in:
+                if voice_auth is not None and voice_auth.has_voiceprint():
                     matched, score = voice_auth.verify(audio)
                     print(f"[voice_auth] score={score:.3f} matched={matched}", flush=True)
                     if not matched:
@@ -739,15 +792,26 @@ def main():
                 hud.send(state="thinking", label="Transcribing...", caption="")
                 segments, _ = whisper.transcribe(
                     audio,
+                    language="en",
                     beam_size=1,
-                    initial_prompt="Navya, Admin, Brave Origin, YouTube, WhatsApp, Gemini, cloud mode, local mode, API key, stay awake, Hyprland, CachyOS, Kitty, workspace, screenshot, settings, pacman, systemctl, remember.",
+                    initial_prompt="Navya, Admin, Hyprland, CachyOS.",
                     condition_on_previous_text=False,
                     vad_filter=True,
-                    vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.5},
+                    vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.55},
                 )
-                user_text = " ".join(seg.text.strip() for seg in segments).strip()
-                if not user_text:
-                    print("[whisper] no speech recognized", flush=True)
+                kept_parts = []
+                for seg in segments:
+                    if getattr(seg, "no_speech_prob", 0.0) > 0.60:
+                        continue
+                    if getattr(seg, "avg_logprob", 0.0) < -1.05:
+                        continue
+                    txt_seg = seg.text.strip()
+                    if txt_seg:
+                        kept_parts.append(txt_seg)
+                user_text = " ".join(kept_parts).strip()
+                norm_check = re.sub(r"[^a-z ]+", "", user_text.lower()).strip()
+                if not user_text or norm_check in HALLUCINATION_PHRASES or len(norm_check) < 2:
+                    print(f"[whisper] dropped silence/hallucination: {user_text!r}", flush=True)
                     continue
             else:
                 user_text = str(payload or "").strip()
@@ -759,7 +823,7 @@ def main():
 
             normalized = re.sub(r"[^a-z ]+", "", user_text.lower()).strip()
             _cmd_clean = normalized.strip()
-            for _pfx in ("hey navya ", "navya ", "please "):
+            for _pfx in ("hey navya ", "navya ", "okay ", "ok ", "please "):
                 if _cmd_clean.startswith(_pfx):
                     _cmd_clean = _cmd_clean[len(_pfx):].strip()
 
@@ -994,6 +1058,16 @@ def main():
 
             messages.append({"role": "user", "content": user_text})
             messages.append({"role": "assistant", "content": reply})
+            kept_q = []
+            while True:
+                try:
+                    item = input_queue.get_nowait()
+                    if item[0] != "voice":
+                        kept_q.append(item)
+                except queue.Empty:
+                    break
+            for item in kept_q:
+                input_queue.put(item)
 
     except KeyboardInterrupt:
         pass

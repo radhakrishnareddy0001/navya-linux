@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import subprocess
+import uuid
 from pathlib import Path
 
 import httpx
@@ -22,6 +23,8 @@ except ImportError:
     def redact_text(value):
         return str(value)
 
+
+_THOUGHT_SIG_CACHE = {}
 
 STATE_DIR = Path.home() / ".local" / "state" / "navya"
 CLOUD_CFG_PATH = STATE_DIR / "cloud_config.json"
@@ -319,6 +322,15 @@ def sanitize_messages_for_cloud(messages):
     return out
 
 
+def _cache_thought_sig(tc_id, sig):
+    if not tc_id or not sig:
+        return
+    if len(_THOUGHT_SIG_CACHE) > 256:
+        for old_k in list(_THOUGHT_SIG_CACHE.keys())[:64]:
+            _THOUGHT_SIG_CACHE.pop(old_k, None)
+    _THOUGHT_SIG_CACHE[tc_id] = sig
+
+
 def _to_vertex_payload(messages, tools, temperature):
     sanitized = sanitize_messages_for_cloud(messages)
     sys_parts = []
@@ -331,19 +343,21 @@ def _to_vertex_payload(messages, tools, temperature):
                 sys_parts.append({"text": content})
             continue
         if role == "tool":
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": {
-                                "name": m.get("tool_name", "tool"),
-                                "response": {"result": str(content or "")},
-                            }
-                        }
-                    ],
+            fn_resp = {
+                "functionResponse": {
+                    "name": m.get("tool_name", "tool"),
+                    "response": {"result": str(content or "")},
                 }
-            )
+            }
+            if (
+                contents
+                and contents[-1].get("role") == "user"
+                and contents[-1].get("parts")
+                and "functionResponse" in contents[-1]["parts"][0]
+            ):
+                contents[-1]["parts"].append(fn_resp)
+            else:
+                contents.append({"role": "user", "parts": [fn_resp]})
             continue
         v_role = "model" if role == "assistant" else "user"
         parts = []
@@ -358,14 +372,21 @@ def _to_vertex_payload(messages, tools, temperature):
         elif isinstance(content, str) and content:
             parts.append({"text": content})
         if role == "assistant" and m.get("tool_calls"):
-            for tc in m["tool_calls"]:
+            for tc_idx, tc in enumerate(m["tool_calls"]):
                 fn = tc.get("function") or {}
                 raw_args = fn.get("arguments", "{}")
                 try:
                     parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                 except Exception:
                     parsed_args = {}
-                parts.append({"functionCall": {"name": fn.get("name", ""), "args": parsed_args}})
+                cid = tc.get("id") or ""
+                part_obj = {"functionCall": {"name": fn.get("name", ""), "args": parsed_args}}
+                sig = tc.get("thought_signature") or _THOUGHT_SIG_CACHE.get(cid, "")
+                if sig:
+                    part_obj["thoughtSignature"] = sig
+                elif tc_idx == 0:
+                    part_obj["thoughtSignature"] = "skip_thought_signature_validator"
+                parts.append(part_obj)
         if parts:
             contents.append({"role": v_role, "parts": parts})
 
@@ -377,8 +398,8 @@ def _to_vertex_payload(messages, tools, temperature):
         payload["systemInstruction"] = {"parts": sys_parts}
     if tools:
         decls = []
-        for s in python_tools_to_openai_schemas(tools):
-            fn = s["function"]
+        for s_item in python_tools_to_openai_schemas(tools):
+            fn = s_item["function"]
             decls.append(
                 {
                     "name": fn["name"],
@@ -428,6 +449,8 @@ def _call_vertex_api(cfg, api_key, messages, tools, cancel_event, on_token, temp
                     continue
                 for cand in evt.get("candidates") or []:
                     for part in (cand.get("content") or {}).get("parts") or []:
+                        if part.get("thought") is True:
+                            continue
                         if "text" in part and part["text"]:
                             text_parts.append(part["text"])
                             if on_token is not None:
@@ -437,7 +460,17 @@ def _call_vertex_api(cfg, api_key, messages, tools, cancel_event, on_token, temp
                             name = fc.get("name", "")
                             args = dict(fc.get("args") or {})
                             if name:
-                                tool_calls.append({"id": f"{prov}_{len(tool_calls) + 1}", "name": name, "arguments": args})
+                                tc_id = fc.get("id") or f"{prov}_{uuid.uuid4().hex[:10]}"
+                                sig = part.get("thoughtSignature") or part.get("thought_signature") or ""
+                                _cache_thought_sig(tc_id, sig)
+                                tool_calls.append(
+                                    {
+                                        "id": tc_id,
+                                        "name": name,
+                                        "arguments": args,
+                                        "thought_signature": sig,
+                                    }
+                                )
 
     return {
         "text": "".join(text_parts),
