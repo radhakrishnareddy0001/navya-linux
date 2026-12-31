@@ -36,7 +36,7 @@ PROVIDER_PRESETS = {
         "gemini-2.5-flash",
     ),
     "gemini": (
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         "gemini-2.5-flash",
     ),
     "groq": (
@@ -96,9 +96,7 @@ def save_cloud_config(cfg):
 
 def detect_provider(api_key):
     key = str(api_key or "").strip()
-    if key.startswith("AQ."):
-        prov = "vertex"
-    elif key.startswith("AIza"):
+    if key.startswith("AQ.") or key.startswith("AIza"):
         prov = "gemini"
     elif key.startswith("gsk_"):
         prov = "groq"
@@ -394,22 +392,24 @@ def _to_vertex_payload(messages, tools, temperature):
 
 def _call_vertex_api(cfg, api_key, messages, tools, cancel_event, on_token, temperature):
     model = cfg["model"]
+    prov = cfg.get("provider", "gemini")
     url = cfg["base_url"].format(model=model)
     stream_url = url.replace(":generateContent", ":streamGenerateContent")
     payload = _to_vertex_payload(messages, tools, temperature)
+
+    if prov == "gemini":
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        params = {"alt": "sse"}
+    else:
+        headers = {"Content-Type": "application/json"}
+        params = {"alt": "sse", "key": api_key}
 
     text_parts = []
     tool_calls = []
     cancelled = False
 
     with httpx.Client(timeout=httpx.Timeout(12.0, read=45.0)) as hc:
-        with hc.stream(
-            "POST",
-            stream_url,
-            params={"alt": "sse", "key": api_key},
-            headers={"Content-Type": "application/json"},
-            json=payload,
-        ) as resp:
+        with hc.stream("POST", stream_url, params=params, headers=headers, json=payload) as resp:
             if resp.status_code != 200:
                 body = resp.read().decode("utf-8", errors="ignore")[:240]
                 raise RuntimeError(f"HTTP {resp.status_code}: {body}")
@@ -437,16 +437,32 @@ def _call_vertex_api(cfg, api_key, messages, tools, cancel_event, on_token, temp
                             name = fc.get("name", "")
                             args = dict(fc.get("args") or {})
                             if name:
-                                tool_calls.append({"id": f"vertex_{len(tool_calls) + 1}", "name": name, "arguments": args})
+                                tool_calls.append({"id": f"{prov}_{len(tool_calls) + 1}", "name": name, "arguments": args})
 
     return {
         "text": "".join(text_parts),
         "tool_calls": tool_calls,
         "cancelled": cancelled,
         "backend": "cloud",
-        "provider": "vertex",
+        "provider": prov,
         "fallback_reason": None,
     }
+
+
+def _probe_google_endpoint(prov, base_url, model, key):
+    url = base_url.format(model=model)
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": "Reply with only OK."}]}],
+        "generationConfig": {"maxOutputTokens": 8, "temperature": 0.0},
+    }
+    if prov == "gemini":
+        headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+        params = None
+    else:
+        headers = {"Content-Type": "application/json"}
+        params = {"key": key}
+    with httpx.Client(timeout=httpx.Timeout(12.0)) as hc:
+        return hc.post(url, params=params, headers=headers, json=payload)
 
 
 def verify_cloud_connection():
@@ -454,33 +470,42 @@ def verify_cloud_connection():
     key = get_api_key()
     if not key:
         return False, "No API key saved."
+    prov = cfg.get("provider", "gemini")
+    mod = cfg.get("model", "")
     try:
-        if cfg.get("provider") == "vertex":
-            url = cfg["base_url"].format(model=cfg["model"])
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": "Reply with only OK."}]}],
-                "generationConfig": {"maxOutputTokens": 8, "temperature": 0.0},
-            }
-            with httpx.Client(timeout=httpx.Timeout(12.0)) as hc:
-                resp = hc.post(url, params={"key": key}, headers={"Content-Type": "application/json"}, json=payload)
-        else:
-            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-            if cfg.get("provider") == "openrouter":
-                headers["HTTP-Referer"] = "https://github.com/navya-linux"
-                headers["X-Title"] = "Navya Linux Assistant"
-            payload = {
-                "model": cfg["model"],
-                "messages": [{"role": "user", "content": "Reply with only OK."}],
-                "max_tokens": 8,
-                "temperature": 0.0,
-            }
-            with httpx.Client(timeout=httpx.Timeout(12.0)) as hc:
-                resp = hc.post(cfg["base_url"], headers=headers, json=payload)
+        if prov in ("gemini", "vertex"):
+            resp = _probe_google_endpoint(prov, cfg["base_url"], mod, key)
+            if resp.status_code == 200:
+                return True, f"Connected to {prov} ({mod})."
+            if key.startswith("AQ."):
+                alt = "vertex" if prov == "gemini" else "gemini"
+                alt_url = PROVIDER_PRESETS[alt][0]
+                alt_resp = _probe_google_endpoint(alt, alt_url, mod, key)
+                if alt_resp.status_code == 200:
+                    cfg["provider"] = alt
+                    cfg["base_url"] = alt_url
+                    save_cloud_config(cfg)
+                    return True, f"Connected to {alt} ({mod})."
+            body = redact_text(resp.text[:180])
+            return False, f"HTTP {resp.status_code} ({prov}): {body}"
+
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        if prov == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/navya-linux"
+            headers["X-Title"] = "Navya Linux Assistant"
+        payload = {
+            "model": mod,
+            "messages": [{"role": "user", "content": "Reply with only OK."}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        }
+        with httpx.Client(timeout=httpx.Timeout(12.0)) as hc:
+            resp = hc.post(cfg["base_url"], headers=headers, json=payload)
 
         if resp.status_code == 200:
-            return True, "Connected to " + str(cfg.get("provider", "cloud")) + " (" + str(cfg.get("model", "")) + ")."
+            return True, f"Connected to {prov} ({mod})."
         body = redact_text(resp.text[:180])
-        return False, "HTTP " + str(resp.status_code) + " (" + str(cfg.get("provider", "cloud")) + "): " + str(body)
+        return False, f"HTTP {resp.status_code} ({prov}): {body}"
     except Exception as exc:
         return False, redact_text(str(exc))[:140]
 
@@ -554,7 +579,7 @@ def _stream_local_ollama(client, messages, model, tools, cancel_event, on_token,
 
 
 def _stream_cloud_api(cfg, api_key, messages, tools, cancel_event, on_token, temperature):
-    if cfg.get("provider") == "vertex":
+    if cfg.get("provider") in ("gemini", "vertex"):
         return _call_vertex_api(cfg, api_key, messages, tools, cancel_event, on_token, temperature)
 
     base_url = cfg["base_url"]
