@@ -33,11 +33,11 @@ LOCAL_FALLBACK_MODEL = os.environ.get("NAVYA_CHAT_MODEL", "qwen3.5:4b")
 PROVIDER_PRESETS = {
     "vertex": (
         "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
     ),
     "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
     ),
     "groq": (
         "https://api.groq.com/openai/v1/chat/completions",
@@ -453,7 +453,7 @@ def _probe_google_endpoint(prov, base_url, model, key):
     url = base_url.format(model=model)
     payload = {
         "contents": [{"role": "user", "parts": [{"text": "Reply with only OK."}]}],
-        "generationConfig": {"maxOutputTokens": 8, "temperature": 0.0},
+        "generationConfig": {"maxOutputTokens": 32, "temperature": 0.0},
     }
     if prov == "gemini":
         headers = {"Content-Type": "application/json", "x-goog-api-key": key}
