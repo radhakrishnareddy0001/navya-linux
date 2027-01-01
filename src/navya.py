@@ -290,10 +290,36 @@ HALLUCINATION_PHRASES = frozenset({
     "hmm",
     "uh",
     "um",
-    "bye",
     "subtitles by",
     "subscribe",
 })
+
+
+def trim_speech_for_auth(audio, sr=SAMPLE_RATE):
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    win = 320
+    hop = 160
+    if arr.size < win:
+        return arr
+    n_frames = 1 + (arr.size - win) // hop
+    rms = np.empty(n_frames, dtype=np.float32)
+    for idx in range(n_frames):
+        seg = arr[idx * hop : idx * hop + win]
+        rms[idx] = float(np.sqrt(np.mean(seg * seg)))
+    max_r = float(np.max(rms)) if rms.size else 0.0
+    if max_r < 0.015:
+        return arr
+    thresh = max(0.025, max_r * 0.22)
+    keep = rms >= thresh
+    if not np.any(keep):
+        return arr
+    # Keep 1-frame padding around voiced frames, drop all dead silence
+    padded = keep.copy()
+    padded[1:] |= keep[:-1]
+    padded[:-1] |= keep[1:]
+    chunks = [arr[idx * hop : (idx + 1) * hop] for idx in range(n_frames) if padded[idx]]
+    voiced = np.concatenate(chunks) if chunks else arr
+    return voiced if voiced.size >= int(sr * 0.28) else arr
 
 
 class LiveMicListener:
@@ -501,7 +527,7 @@ def ask_navya(client, messages, hud, cancel_event=None):
         "role": "system",
         "content": (
             f"You are Navya, Admin personal Linux assistant on CachyOS Hyprland ({mode_desc} mode). "
-            "Address the user as Admin and answer general knowledge, concepts, programming, and explanations directly and clearly in 1 to 3 concise spoken sentences. "
+            "You hear Admin via the local microphone/Whisper pipeline and reply aloud via TTS. Address the user as Admin and answer general knowledge, concepts, programming, and explanations directly and clearly in 1 to 3 concise spoken sentences. "
             "Do NOT refuse conceptual questions. "
             "Only note that no local tool ran if Admin explicitly asked you to open an app, run a shell command, or inspect a file or live system state.\n\n"
             + mem_ctx
@@ -784,11 +810,30 @@ def main():
             if from_voice:
                 audio = payload
                 if voice_auth is not None and voice_auth.has_voiceprint():
-                    matched, score = voice_auth.verify(audio)
-                    print(f"[voice_auth] score={score:.3f} matched={matched}", flush=True)
-                    if not matched:
-                        hud.send(state="listening", label="Voice ignored", caption=f"Speaker mismatch ({score:.2f})")
-                        continue
+                    v_audio = trim_speech_for_auth(audio)
+                    v_dur = v_audio.size / float(SAMPLE_RATE)
+                    if v_dur < 1.00:
+                        print(f"[voice_auth] short clip ({v_dur:.2f}s) -> allowed in active HUD", flush=True)
+                    else:
+                        _, score = voice_auth.verify(v_audio)
+                        emb = voice_auth.extract_embedding(v_audio, sample_rate=SAMPLE_RATE)
+                        if emb is not None:
+                            wp_npz = Path.home() / ".local" / "state" / "navya" / "wake_profile.npz"
+                            if wp_npz.is_file():
+                                try:
+                                    wdata = np.load(wp_npz, allow_pickle=False)
+                                    if "wake_emb" in wdata:
+                                        score = max(score, float(np.dot(emb, wdata["wake_emb"].astype(np.float32))))
+                                except Exception:
+                                    pass
+                            eff_thresh = 0.32 if v_dur < 1.80 else 0.40
+                            matched = (score >= eff_thresh)
+                            print(f"[voice_auth] score={score:.3f} voiced={v_dur:.2f}s thresh={eff_thresh:.2f} matched={matched}", flush=True)
+                            if not matched:
+                                hud.send(state="listening", label="Voice ignored", caption=f"Speaker mismatch ({score:.2f})")
+                                continue
+                        else:
+                            print(f"[voice_auth] short/unclear embedding ({v_dur:.2f}s) -> allowed", flush=True)
                 hud.send(state="thinking", label="Transcribing...", caption="")
                 segments, _ = whisper.transcribe(
                     audio,
@@ -948,7 +993,20 @@ def main():
                     speak_with_captions(hud, _reply_msg, runtime_dir, cancel_event=cancel_event, voice_enabled=from_voice)
                 continue
 
-            if normalized in ("bye", "goodbye", "exit", "sleep", "close", "shutdown navya", "go to sleep"):
+            _exit_words = _cmd_clean.split()
+            _exit_blocked = bool(re.search(r"\b(don t|dont|do not|never|what|why|how|explain|meaning)\b", _cmd_clean))
+            _exit_phrase = bool(
+                len(_exit_words) <= 8
+                and not _exit_blocked
+                and (
+                    re.search(
+                        r"\b(bye|goodbye|good\s+bye|see\s+you|go\s+offline|go\s+to\s+sleep|shut\s*down|power\s+off|turn\s+off\s+navya|exit\s+navya|sleep\s+now)\b",
+                        _cmd_clean,
+                    )
+                    or _cmd_clean in ("exit", "sleep", "close", "offline")
+                )
+            )
+            if _exit_phrase:
                 busy_flag[0] = True
                 mic.set_mode("paused")
                 speak_with_captions(hud, "Standing by, Admin.", runtime_dir, voice_enabled=from_voice)
